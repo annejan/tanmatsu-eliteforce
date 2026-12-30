@@ -1,0 +1,128 @@
+map forge5 24 200
+1000 +button2
+1300 -button2
+1500 god
+1600 cl_yawspeed 60
+3000 measure
+3000 +right
+6000 shot forge5_1
+6100 measure
+9000 -right
+9000 +forward
+11500 -forward
+11500 +left
+14500 shot forge5_2
+14600 measure
+15000 +attack
+16500 -attack
+17500 -left
+17500 +forward
+20000 -forward
+20000 +right
+23000 stop
+23000 -right
+23000 shot forge5_3
+map borg1 24 200
+1000 +button2
+1300 -button2
+1500 god
+1600 cl_yawspeed 60
+3000 measure
+3000 +right
+6000 shot borg1_1
+6100 measure
+9000 -right
+9000 +forward
+11500 -forward
+11500 +left
+14500 shot borg1_2
+14600 measure
+15000 +attack
+16500 -attack
+17500 -left
+17500 +forward
+20000 -forward
+20000 +right
+23000 stop
+23000 -right
+23000 shot borg1_3
+map stasis2 24 200
+1000 +button2
+1300 -button2
+1500 god
+1600 cl_yawspeed 60
+3000 measure
+3000 +right
+6000 shot stasis2_1
+6100 measure
+9000 -right
+9000 +forward
+11500 -forward
+11500 +left
+14500 shot stasis2_2
+14600 measure
+15000 +attack
+16500 -attack
+17500 -left
+17500 +forward
+20000 -forward
+20000 +right
+23000 stop
+23000 -right
+23000 shot stasis2_3
+map scav5 24 200
+1000 +button2
+1300 -button2
+1500 god
+1600 cl_yawspeed 60
+3000 measure
+3000 +right
+6000 shot scav5_1
+6100 measure
+9000 -right
+9000 +forward
+11500 -forward
+11500 +left
+14500 shot scav5_2
+14600 measure
+15000 +attack
+16500 -attack
+17500 -left
+17500 +forward
+20000 -forward
+20000 +right
+23000 stop
+23000 -right
+23000 shot scav5_3
+map voy5 34 200
+1000 +button2
+1300 -button2
+1500 god
+1600 cl_yawspeed 60
+3000 measure
+3000 +right
+6000 shot voy5_1
+6100 measure
+9000 -right
+9000 +forward
+11500 -forward
+11500 +left
+14500 shot voy5_2
+14600 measure
+15000 +attack
+16500 -attack
+17500 -left
+17500 +forward
+20000 -forward
+20000 +right
+23000 stop
+23000 -right
+23000 shot voy5_3
+24000 save tour
+25500 reload tour
+26500 measure
+26500 +right
+29500 shot voy5_4
+29600 measure
+32500 stop
+32500 -right

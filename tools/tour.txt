@@ -1,0 +1,156 @@
+map - 15 60
+2500 pad A
+2800 pad
+4600 shot menu_1
+5500 pad DOWN
+5800 pad
+6500 pad DOWN
+6800 pad
+7500 pad A
+7800 pad
+10300 shot menu_2
+11200 pad B
+11500 pad
+13500 shot menu_3
+map borg1 36 200
+1000 +button2
+1300 -button2
+1500 god
+1600 cl_yawspeed 60
+3000 measure
+3000 +right
+6000 shot borg1_1
+6100 measure
+9000 -right
+9000 +forward
+11500 -forward
+11500 +left
+14500 shot borg1_2
+14600 measure
+15000 +attack
+16500 -attack
+17500 -left
+17500 +forward
+20000 -forward
+20000 +right
+23000 stop
+23000 -right
+23000 shot borg1_3
+23500 player
+24000 await
+24000 use t96
+24200 player
+24300 +button2
+24600 -button2
+25500 measure
+25500 +right
+29500 shot change_1
+29500 -right
+29600 measure
+29600 +forward
+32000 -forward
+32500 stop
+33000 player
+33000 shot change_2
+map stasis2 24 200
+1000 +button2
+1300 -button2
+1500 god
+1600 cl_yawspeed 60
+3000 measure
+3000 +right
+6000 shot stasis2_1
+6100 measure
+9000 -right
+9000 +forward
+11500 -forward
+11500 +left
+14500 shot stasis2_2
+14600 measure
+15000 +attack
+16500 -attack
+17500 -left
+17500 +forward
+20000 -forward
+20000 +right
+23000 stop
+23000 -right
+23000 shot stasis2_3
+map forge5 40 200
+1000 +button2
+1300 -button2
+1500 god
+3000 pad LY=0
+3600 pad
+3900 pad RX=40
+4300 pad
+4800 player
+5000 shot save_1
+5800 pad START
+6100 pad
+7600 pad DOWN
+7900 pad
+8600 pad A
+8900 pad
+10400 pad DOWN
+10700 pad
+11400 pad A
+11700 pad
+16700 shot save_2
+17600 pad B
+17900 pad
+19100 pad B
+19400 pad
+20600 pad LY=255
+22100 pad
+22400 pad RX=20
+23100 pad
+23600 player
+23800 shot save_3
+24600 pad START
+24900 pad
+26400 pad DOWN
+26700 pad
+27400 pad DOWN
+27700 pad
+28400 pad A
+28700 pad
+30200 pad DOWN
+30500 pad
+31200 pad DOWN
+31500 pad
+32200 shot save_4
+33100 pad A
+33400 pad
+34600 await
+34600 pad A
+34900 pad
+37400 player
+37600 shot save_5
+38400 stop
+map borg3 12 200
+1000 +button2
+1300 -button2
+1500 god
+3000 measure
+3000 +right
+8000 shot borg3_1
+8100 measure
+8200 +forward
+10500 -forward
+10500 -right
+11000 shot borg3_2
+11100 stop
+map voy16 12 200
+1000 +button2
+1300 -button2
+1500 god
+3000 measure
+3000 +right
+8000 shot voy16_1
+8100 measure
+8200 +forward
+10500 -forward
+10500 -right
+11000 shot voy16_2
+11100 stop

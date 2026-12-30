@@ -1,0 +1,5631 @@
+diff -Nur orig/efcode/cgame/cg_particles.c cut/efcode/cgame/cg_particles.c
+--- orig/efcode/cgame/cg_particles.c
++++ cut/efcode/cgame/cg_particles.c
+@@ -141,7 +141,7 @@
+ #ifdef WOLF_PARTICLES
+ #define		MAX_PARTICLES	1024 * 8
+ #else
+-#define		MAX_PARTICLES 1024
++#define		MAX_PARTICLES 256
+ #endif
+ 
+ cparticle_t	*active_particles, *free_particles;
+diff -Nur orig/efcode/client/cl_cin.c cut/efcode/client/cl_cin.c
+--- orig/efcode/client/cl_cin.c
++++ cut/efcode/client/cl_cin.c
+@@ -71,14 +71,14 @@
+ static	long				ROQ_UG_tab[256];
+ static	long				ROQ_VG_tab[256];
+ static	long				ROQ_VR_tab[256];
+-static	unsigned short		vq2[256*16*4];
+-static	unsigned short		vq4[256*64*4];
+-static	unsigned short		vq8[256*256*4];
+ 
+ 
+ typedef struct {
+ 	byte				linbuf[DEFAULT_CIN_WIDTH*DEFAULT_CIN_HEIGHT*4*2];
+ 	byte				file[65536];
++	unsigned short		vq2_[256*16*4];
++	unsigned short		vq4_[256*64*4];
++	unsigned short		vq8_[256*256*4];
+ 	short				sqrTable[256];
+ 
+ 	int		mcomp[256];
+@@ -143,7 +143,11 @@
+ 	int					fadeDownStart;	// CL_ScaledMilliseconds() when the last frame was reached
+ } cin_cache;
+ 
+-static cinematics_t		cin;
++static cinematics_t		*cin_mem;	// 2.8 MB, only while something plays
++#define cin (*cin_mem)
++#define vq2 cin.vq2_
++#define vq4 cin.vq4_
++#define vq8 cin.vq8_
+ static cin_cache		cinTable[MAX_VIDEO_HANDLES];
+ static int				currentHandle = -1;
+ static int				CL_handle = -1;
+@@ -159,6 +163,12 @@
+ 			CIN_StopCinematic(i);
+ 		}
+ 	}
++	for ( i = 0 ; i < MAX_VIDEO_HANDLES ; i++ ) {
++		cinTable[i].buf = NULL;
++		cinTable[i].status = FMV_IDLE;
++	}
++	free( cin_mem );
++	cin_mem = NULL;
+ }
+ 
+ 
+@@ -1430,6 +1440,8 @@
+ 		return cinTable[handle].status;
+ 	}
+ 
++	if (!cin_mem) return FMV_EOF;
++
+ 	if (cin.currentHandle != handle) {
+ 		currentHandle = handle;
+ 		cin.currentHandle = currentHandle;
+@@ -1529,6 +1541,17 @@
+ 
+ 	Com_DPrintf("CIN_PlayCinematic( %s )\n", arg);
+ 
++	if ( FS_ReadFile( name, NULL ) <= 0 ) {	// before the 3 MB below, that stay
++		Com_DPrintf( "no film %s\n", name );
++		return -1;
++	}
++	if ( !cin_mem ) {
++		cin_mem = malloc( sizeof(cinematics_t) );
++		if ( !cin_mem ) {
++			Com_Printf( "No memory to play %s\n", arg );
++			return -1;
++		}
++	}
+ 	Com_Memset(&cin, 0, sizeof(cinematics_t) );
+ 	currentHandle = CIN_HandleForVideo();
+ 
+diff -Nur orig/efcode/client/cl_console.c cut/efcode/client/cl_console.c
+--- orig/efcode/client/cl_console.c
++++ cut/efcode/client/cl_console.c
+@@ -29,7 +29,7 @@
+ 
+ #define	NUM_CON_TIMES 4
+ 
+-#define		CON_TEXTSIZE	32768
++#define		CON_TEXTSIZE	8192
+ typedef struct {
+ 	qboolean	initialized;
+ 
+diff -Nur orig/efcode/client/client.h cut/efcode/client/client.h
+--- orig/efcode/client/client.h
++++ cut/efcode/client/client.h
+@@ -86,7 +86,7 @@
+ // the parseEntities array must be large enough to hold PACKET_BACKUP frames of
+ // entities, so that when a delta compressed message arives from the server
+ // it can be un-deltad from the original 
+-#define	MAX_PARSE_ENTITIES	( PACKET_BACKUP * MAX_SNAPSHOT_ENTITIES )
++#define	MAX_PARSE_ENTITIES	256
+ 
+ extern int g_console_field_width;
+ 
+@@ -145,7 +145,7 @@
+ 	// big stuff at end of structure so most offsets are 15 bits or less
+ 	clSnapshot_t	snapshots[PACKET_BACKUP];
+ 
+-	entityState_t	entityBaselines[MAX_GENTITIES];	// for delta compression when not in previous frame
++	entityState_t	entityBaselines[1];	// for delta compression when not in previous frame
+ 
+ 	entityState_t	parseEntities[MAX_PARSE_ENTITIES];
+ } clientActive_t;
+diff -Nur orig/efcode/client/cl_keys.c cut/efcode/client/cl_keys.c
+--- orig/efcode/client/cl_keys.c
++++ cut/efcode/client/cl_keys.c
+@@ -1386,6 +1386,12 @@
+ 		return;
+ 	}
+ 
++	// a camera scene of the campaign: two clicks skip it, and none of them fires
++	if ( Key_GetCatcher( ) == 0 ) {
++		extern qboolean SP_SceneKey( int key, int repeats );
++		if ( SP_SceneKey( key, keys[key].repeats ) ) return;
++	}
++
+ 	// send the bound action
+ 	CL_ParseBinding( key, qtrue, time );
+ 
+diff -Nur orig/efcode/client/cl_main.c cut/efcode/client/cl_main.c
+--- orig/efcode/client/cl_main.c
++++ cut/efcode/client/cl_main.c
+@@ -2085,6 +2085,10 @@
+ void Key_ToggleFullscreen_f( void );	// cl_keys.c
+ 
+ void CL_Vid_Restart_f( void ) {
++	Com_Printf( "vid_restart: the badge has one picture size\n" );
++}
++
++static void CL_Vid_RestartOfThePC( void ) {
+ 	int refShutdownCode = qtrue;	// REF_KEEP_WINDOW
+ 
+ #if defined( USE_VULKAN ) && !defined( __ANDROID__ )
+@@ -2211,7 +2215,11 @@
+ handles will be invalid
+ =================
+ */
+-void CL_Snd_Restart_f(void)
++void CL_Snd_Restart_f( void ) {
++	Com_Printf( "snd_restart: the badge has one kind of sound\n" );
++}
++
++static void CL_Snd_RestartOfThePC( void )
+ {
+ 	CL_Snd_Shutdown();
+ 	// sound will be reinitialized by vid_restart
+@@ -3351,8 +3359,14 @@
+ 	recovering = qfalse;
+ }
+ 
++void S_ReadyFrame( void );
++void R_ReadyFrame( void );
++
+ void CL_Frame ( int msec ) {
+ 
++	S_ReadyFrame();
++	R_ReadyFrame();
++
+ 	if ( !com_cl_running->integer ) {
+ 		return;
+ 	}
+@@ -3903,10 +3917,37 @@
+ CL_RefMalloc
+ ============
+ */
+-void *CL_RefMalloc( int size ) {
++// An image being loaded needs up to 1 MB for a moment: from the heap, so that
++// the zone need not have room for it.
++#define BIG_REF_ALLOC	32768
++static void *cl_refBig[8];
++
++static void *CL_RefMalloc( int size ) {
++	if ( size >= BIG_REF_ALLOC ) {
++		for ( int i = 0; i < ARRAY_LEN( cl_refBig ); i++ ) {
++			if ( !cl_refBig[i] ) {
++				cl_refBig[i] = calloc( 1, size );
++				if ( cl_refBig[i] ) {
++					return cl_refBig[i];
++				}
++				break;
++			}
++		}
++	}
+ 	return Z_TagMalloc( size, TAG_RENDERER );
+ }
+ 
++static void CL_RefFree( void *ptr ) {
++	for ( int i = 0; i < ARRAY_LEN( cl_refBig ); i++ ) {
++		if ( ptr && ptr == cl_refBig[i] ) {
++			cl_refBig[i] = NULL;
++			free( ptr );
++			return;
++		}
++	}
++	Z_Free( ptr );
++}
++
+ int CL_ScaledMilliseconds(void) {
+ 	return Sys_Milliseconds()*com_timescale->value;
+ }
+@@ -4084,7 +4125,7 @@
+ 	ri.Error = Com_Error;
+ 	ri.Milliseconds = CL_ScaledMilliseconds;
+ 	ri.Malloc = CL_RefMalloc;
+-	ri.Free = Z_Free;
++	ri.Free = CL_RefFree;
+ #ifdef HUNK_DEBUG
+ 	ri.Hunk_AllocDebug = Hunk_AllocDebug;
+ #else
+@@ -4094,9 +4135,16 @@
+ 	ri.Hunk_FreeTempMemory = Hunk_FreeTempMemory;
+ 
+ 	ri.CM_ClusterPVS = CM_ClusterPVS;
++	ri.CM_Planes = CM_Planes;
+ 	ri.CM_DrawDebugSurface = CM_DrawDebugSurface;
+ 
+ 	ri.FS_ReadFile = FS_ReadFile;
++	ri.FS_FOpenFileRead = FS_FOpenFileRead;
++	ri.FS_Seek = FS_Seek;
++	ri.FS_ReadPart = FS_ReadPart;
++	ri.FS_Read = FS_Read;
++	ri.Hunk_Expect = Hunk_Expect;
++	ri.FS_FCloseFile = FS_FCloseFile;
+ 	ri.FS_FreeFile = FS_FreeFile;
+ 	ri.FS_WriteFile = FS_WriteFile;
+ 	ri.FS_FreeFileList = FS_FreeFileList;
+diff -Nur orig/efcode/client/cl_scrn.c cut/efcode/client/cl_scrn.c
+--- orig/efcode/client/cl_scrn.c
++++ cut/efcode/client/cl_scrn.c
+@@ -946,11 +946,13 @@
+ 		return;                   // re.EndFrame() is issued by the SCR_UpdateScreen caller
+ 	}
+ 
++	extern int SP_IsActive( void );
+ 	uiFullscreen = SPUI_IsActive() ? SPUI_IsFullscreen() : (uivm && VM_Call( uivm, UI_IS_FULLSCREEN ));
+ 
+ 	// wide aspect ratio screens need to have the sides cleared
+ 	// unless they are displaying game renderings
+-	if ( ( uiFullscreen || clc.state < CA_LOADING
++	// (not under a mission's view, which covers the whole screen: the bars were a seventh of the pixels of every picture)
++	if ( !( clc.state == CA_ACTIVE && !uiFullscreen && SP_IsActive() ) && ( uiFullscreen || clc.state < CA_LOADING
+ #ifdef USE_FLEXIBLE_DISPLAY
+ 	  || ( cl_flexibleDisplay->integer && ( clc.state != CA_ACTIVE || cl_viewmode->integer == 1 ) )
+ #endif
+diff -Nur orig/efcode/client/snd_adpcm.c cut/efcode/client/snd_adpcm.c
+--- orig/efcode/client/snd_adpcm.c
++++ cut/efcode/client/snd_adpcm.c
+@@ -291,7 +291,7 @@
+ 	adpcm_state_t	state;
+ 	int				inOffset;
+ 	int				count;
+-	int				n;
++	int				n, i;
+ 	sndBuffer		*newchunk, *chunk;
+ 	byte			*out;
+ 
+@@ -322,9 +322,57 @@
+ 		out = (byte *)chunk->sndChunk;
+ 
+ 		// encode the samples
+-		S_AdpcmEncode( samples + inOffset, (char *) out, n, &state );
++		for ( i = 0 ; i < n ; i += ADPCM_MARK ) {
++			chunk->marks[i / ADPCM_MARK] = state;
++			S_AdpcmEncode( samples + inOffset + i, (char *) out + i / 2, MIN( n - i, ADPCM_MARK ), &state );
++		}
+ 
+ 		inOffset += n;
+ 		count -= n;
+ 	}
+ }
++
++
++/*
++====================
++S_AdpcmRead
++
++Gives count samples (1 or more) from offset in a sound's chunk. Starts at the
++mark before the offset: the mixer goes back in time in each frame.
++====================
++*/
++void S_AdpcmRead( const sndBuffer *chunk, int offset, int count, short *to ) {
++	static int				steps[89][16];	// the change times 256, plus the next index
++	const adpcm_state_t		*mark = &chunk->marks[offset / ADPCM_MARK];
++	const byte				*in = (const byte *)chunk->sndChunk;
++	const int				end = offset + count;
++	int						i, s, value, index;
++
++	if ( !steps[88][0] ) {	// the last row is never 0
++		for ( index = 0 ; index < 89 ; index++ ) {
++			const int step = stepsizeTable[index];
++			for ( i = 0 ; i < 16 ; i++ ) {
++				int next = index + indexTable[i];
++				int diff = ( step >> 3 ) + ( i & 4 ? step : 0 ) + ( i & 2 ? step >> 1 : 0 ) + ( i & 1 ? step >> 2 : 0 );
++				next = next < 0 ? 0 : next > 88 ? 88 : next;
++				steps[index][i] = ( i & 8 ? -diff : diff ) * 256 + next;
++			}
++		}
++	}
++
++	value = mark->sample;
++	index = mark->index;
++#define STEP( delta ) \
++	s = steps[index][delta]; \
++	value += s >> 8; \
++	index = s & 255; \
++	if ( value != (short)value ) value = value < 0 ? -32768 : 32767
++	for ( i = offset / ADPCM_MARK * ADPCM_MARK ; i < offset ; i++ ) {
++		STEP( i & 1 ? in[i >> 1] & 15 : in[i >> 1] >> 4 );
++	}
++	for ( ; i < end ; i++ ) {
++		STEP( i & 1 ? in[i >> 1] & 15 : in[i >> 1] >> 4 );
++		*to++ = value;
++	}
++#undef STEP
++}
+diff -Nur orig/efcode/client/snd_dma.c cut/efcode/client/snd_dma.c
+--- orig/efcode/client/snd_dma.c
++++ cut/efcode/client/snd_dma.c
+@@ -69,7 +69,7 @@
+ 
+ // MAX_SFX may be larger than MAX_SOUNDS because
+ // of custom player sounds
+-#define		MAX_SFX			10246	// retail S_FindName cap is 10246; was 4096 here -> hit "out of sfx_t" 2.5x too early on long sessions
++#define		MAX_SFX			2048	// retail S_FindName cap is 10246; was 4096 here -> hit "out of sfx_t" 2.5x too early on long sessions
+ sfx_t		s_knownSfx[MAX_SFX];
+ int			s_numSfx = 0;
+ 
+@@ -407,6 +407,10 @@
+ 
+ 	sfx->inMemory = qfalse;
+ 	sfx->soundCompressed = compressed;
++	if ( S_KnowReadySound( sfx ) ) {
++		sfx->defaultSound = qfalse;
++		return sfx - s_knownSfx;
++	}
+ 
+   S_memoryLoad(sfx);
+ 
+@@ -439,6 +443,10 @@
+ 
+ 	if (s_numSfx == 0) {
+ 		SND_setup();
++		S_OpenReadySounds();
++#ifndef ESP_PLATFORM
++		S_WriteReadySounds();
++#endif
+ 
+ 		Com_Memset(s_knownSfx, '\0', sizeof(s_knownSfx));
+ 		Com_Memset(sfxHash, '\0', sizeof(sfx_t *) * LOOP_HASH);
+@@ -451,6 +459,46 @@
+ 	}
+ }
+ 
++/*
++=================
++S_ForgetSounds
++
++badge: before a mission loads. Each one has its own sounds, and with all of them kept the table is full after some
++twenty missions. The menu registers its sounds once: they stay.
++=================
++*/
++void S_ForgetSounds( void ) {
++	int		i;
++	sfx_t	**at;
++
++	if ( !s_soundStarted ) {
++		return;
++	}
++	S_StopAllSounds();
++	for ( i = 1 ; i < s_numSfx ; i++ ) {
++		sfx_t *sfx = &s_knownSfx[i];
++		if ( !sfx->soundName[0] || !Q_stricmpn( sfx->soundName, "sound/interface/", 16 ) || !Q_stricmpn( sfx->soundName, "sound/voice/computer/", 21 ) ||
++				!Q_stricmpn( sfx->soundName, "sound/enemies/borg/futile", 25 ) ) {
++			continue;
++		}
++		for ( at = &sfxHash[S_HashSFXName( sfx->soundName )] ; *at && *at != sfx ; at = &( *at )->next ) {
++		}
++		if ( *at ) {
++			*at = sfx->next;
++		}
++		while ( sfx->soundData ) {
++			sndBuffer *next = sfx->soundData->next;
++			SND_free( sfx->soundData );
++			sfx->soundData = next;
++		}
++		free( sfx->lipSamples );
++		Com_Memset( sfx, 0, sizeof( *sfx ) );
++	}
++	while ( s_numSfx > 1 && !s_knownSfx[s_numSfx-1].soundName[0] ) {
++		s_numSfx--;
++	}
++}
++
+ void S_memoryLoad(sfx_t	*sfx) {
+ 	// load the sound file
+ 	if ( !S_LoadSound ( sfx ) ) {
+diff -Nur orig/efcode/client/snd_local.h cut/efcode/client/snd_local.h
+--- orig/efcode/client/snd_local.h
++++ cut/efcode/client/snd_local.h
+@@ -37,6 +37,8 @@
+ 	int			right;
+ } portable_samplepair_t;
+ 
++#define	ADPCM_MARK			256
++
+ typedef struct adpcm_state {
+     short	sample;		/* Previous output value */
+     char	index;		/* Index into stepsize table */
+@@ -47,6 +49,7 @@
+ 	struct sndBuffer_s		*next;
+     int						size;
+ 	adpcm_state_t			adpcm;
++	adpcm_state_t			marks[SND_CHUNK_SIZE*4/ADPCM_MARK];	// before each ADPCM_MARK samples
+ } sndBuffer;
+ 
+ typedef struct sfx_s {
+@@ -65,6 +68,7 @@
+ 	signed char		*lipSamples;			// sample >> 8, first channel
+ 	int				lipCount;
+ 	float			lipVolRange;			// loudest |sample >> 8| in the sound
++	int				readyOffset, readyLipCount, readyPak;	// S_KnowReadySound: 0 is none, or the pak and 1
+ } sfx_t;
+ 
+ typedef struct {
+@@ -210,8 +214,8 @@
+ extern	vec3_t	listener_up;
+ extern	dma_t	dma;
+ 
+-#define	MAX_RAW_SAMPLES	16384
+-#define MAX_RAW_STREAMS (MAX_CLIENTS * 2 + 2)	// stream 0 music, VoIP, S_RAW_STREAM_CINEMATIC
++#define	MAX_RAW_SAMPLES	8192
++#define MAX_RAW_STREAMS 2
+ extern	portable_samplepair_t s_rawsamples[MAX_RAW_STREAMS][MAX_RAW_SAMPLES];
+ extern	int		s_rawend[MAX_RAW_STREAMS];
+ extern	qboolean	s_gameSoundsHeld;	// S_PauseGameSounds is holding the game's channels + music
+@@ -241,6 +245,8 @@
+ int  S_AdpcmMemoryNeeded( const wavinfo_t *info );
+ void S_AdpcmEncodeSound( sfx_t *sfx, short *samples );
+ void S_AdpcmGetSamples(sndBuffer *chunk, short *to);
++void S_ForgetDecoded( const sfx_t *sfx );
++void S_AdpcmRead(const sndBuffer *chunk, int offset, int count, short *to);
+ 
+ // wavelet function
+ 
+@@ -280,4 +286,7 @@
+ 
+ #ifdef idppc_altivec
+ void S_PaintChannelFrom16_altivec( portable_samplepair_t paintbuffer[PAINTBUFFER_SIZE], int snd_vol, channel_t *ch, const sfx_t *sc, int count, int sampleOffset, int bufferOffset );
++void S_OpenReadySounds( void );
++qboolean S_KnowReadySound( sfx_t *sfx );
++void S_WriteReadySounds( void );
+ #endif
+diff -Nur orig/efcode/client/snd_mem.c cut/efcode/client/snd_mem.c
+--- orig/efcode/client/snd_mem.c
++++ cut/efcode/client/snd_mem.c
+@@ -31,8 +31,9 @@
+ 
+ #include "snd_local.h"
+ #include "snd_codec.h"
++#include "../qcommon/ef_card.h"
+ 
+-#define DEF_COMSOUNDMEGS "8"
++#define DEF_COMSOUNDMEGS "1"
+ 
+ /*
+ ===============================================================================
+@@ -81,7 +82,7 @@
+ 
+ 	cv = Cvar_Get( "com_soundMegs", DEF_COMSOUNDMEGS, CVAR_LATCH | CVAR_ARCHIVE );
+ 
+-	scs = (cv->integer*1536);
++	scs = (cv->integer*768);
+ 
+ 	buffer = malloc(scs*sizeof(sndBuffer) );
+ 	// allocate the stack based hunk allocator
+@@ -252,6 +253,97 @@
+ 	sfx->lipCount = k;
+ }
+ 
++// Sounds that tools/pack.py put in sounds.bin, as they lie in memory: at a mission's start nothing is unpacked or read, and
++// before a sound plays its chunks are read. Head: "EFS1", count, readySound_t sorted by name; then per sound the lip samples
++// (up to a multiple of 4) and the sndBuffers.
++typedef struct {
++	unsigned int	name;
++	int				offset, length, lipCount;
++	float			lipVolRange;
++} readySound_t;
++static ready_t	readyIndex;	// sounds.bin of each pak
++
++static unsigned int ReadySoundHash( const char *s ) {
++	unsigned int	h = 2166136261u;
++	const char		*dot = strrchr( s, '.' );
++	for ( ; *s && s != dot ; s++ ) h = ( h ^ (unsigned char)tolower( *s ) ) * 16777619u;
++	return h;
++}
++
++static int ReadyChunks( int length ) { return ( length + SND_CHUNK_SIZE * 4 - 1 ) / ( SND_CHUNK_SIZE * 4 ); }
++
++void S_OpenReadySounds( void ) {
++	const int n = dma.speed == 22050 ? Ready_Open( &readyIndex, "sounds", 0x31534645, sizeof( readySound_t ), 1 ) : 0;
++	if ( n ) Com_Printf( "%i sounds are ready\n", n );
++}
++
++void S_ReadyFrame( void ) { Ready_Frame( &readyIndex ); }
++
++// At a mission's start: the length is all that it needs, and where the sound is
++qboolean S_KnowReadySound( sfx_t *sfx ) {
++	const unsigned int	key = ReadySoundHash( sfx->soundName );
++	readySound_t		r;
++	const int			pak = readyIndex.size ? Ready_Find( &readyIndex, &key, &r ) : -1;
++	if ( pak < 0 ) return qfalse;
++	sfx->soundLength = r.length, sfx->soundChannels = 1, sfx->soundCompressionMethod = 1;
++	sfx->readyOffset = r.offset, sfx->readyLipCount = r.lipCount, sfx->readyPak = pak + 1, sfx->lipVolRange = r.lipVolRange;
++	return qtrue;
++}
++
++static qboolean S_LoadReadySound( sfx_t *sfx ) {
++	int					i, at, card;
++	sndBuffer			**to = &sfx->soundData;
++	if ( !sfx->readyPak && !S_KnowReadySound( sfx ) ) return qfalse;
++	at = sfx->readyOffset & 0x1fffffff, card = readyIndex.card[sfx->readyPak - 1];
++	free( sfx->lipSamples );
++	sfx->lipSamples = malloc( sfx->readyLipCount + 1 );
++	sfx->lipCount = sfx->lipSamples ? sfx->readyLipCount : 0;
++	// Bit 29: a sound that a small pak leaves out (tools/pack.py, LEAVE_OUT). It plays as long as it is, in silence.
++	const qboolean silent = sfx->readyOffset >> 29 & 1;
++	if ( silent ) Com_Memset( sfx->lipSamples, 0, sfx->lipCount );
++	else Card_Read( card, at, sfx->lipSamples, sfx->lipCount );
++	at += PAD( sfx->readyLipCount, 4 );
++	for ( i = 0; i < ReadyChunks( sfx->soundLength ); i++, at += sizeof( sndBuffer ) ) {
++		sndBuffer *b = SND_malloc();
++		if ( silent ) Com_Memset( b, 0, sizeof( *b ) );
++		else Card_Read( card, at, b, sizeof( *b ) );
++		b->next = NULL;
++		*to = b, to = &b->next;
++	}
++	sfx->lastTimeUsed = Com_Milliseconds() + 1;
++	return qtrue;
++}
++
++#ifndef ESP_PLATFORM
++// EF_SNDLIST=<names, one a line> EF_SNDOUT=<file>: the sounds as they lie in memory, for tools/pack.py. Then the program ends.
++void S_WriteReadySounds( void ) {
++	const char	*list = getenv( "EF_SNDLIST" ), *out = getenv( "EF_SNDOUT" );
++	char		name[MAX_QPATH];
++	FILE		*in, *f;
++	if ( !list || !out || !( in = fopen( list, "r" ) ) || !( f = fopen( out, "wb" ) ) ) return;
++	while ( fscanf( in, "%63s", name ) == 1 ) {
++		static sfx_t		sfx;
++		static const byte	none[4];
++		readySound_t		r;
++		sndBuffer			*b;
++		memset( &sfx, 0, sizeof( sfx ) );
++		Q_strncpyz( sfx.soundName, name, sizeof( sfx.soundName ) );
++		if ( S_LoadSound( &sfx ) && sfx.soundCompressionMethod == 1 && sfx.soundLength ) {
++			r.name = ReadySoundHash( name ), r.offset = 0, r.length = sfx.soundLength, r.lipCount = sfx.lipCount, r.lipVolRange = sfx.lipVolRange;
++			fwrite( &r, sizeof( r ), 1, f );
++			fwrite( sfx.lipSamples, r.lipCount, 1, f );
++			fwrite( none, PAD( r.lipCount, 4 ) - r.lipCount, 1, f );
++			for ( b = sfx.soundData; b; b = b->next ) fwrite( b, sizeof( *b ), 1, f );
++		} else {
++			Com_Printf( "not a sound for sounds.bin: %s\n", name );
++		}
++		while ( sfx.soundData ) b = sfx.soundData->next, SND_free( sfx.soundData ), sfx.soundData = b;
++	}
++	fclose( f );
++	exit( 0 );
++}
++#endif
++
+ /*
+ ==============
+ S_LoadSound
+@@ -267,6 +359,9 @@
+ 	snd_info_t	info;
+ //	int		size;
+ 
++	S_ForgetDecoded( sfx );
++	if ( S_LoadReadySound( sfx ) ) return qtrue;
++
+ 	// load it in
+ 	data = S_CodecLoad(sfx->soundName, &info);
+ 	if(!data)
+@@ -292,7 +387,7 @@
+ 	// manager to do the right thing for us and page
+ 	// sound in as needed
+ 
+-	if( info.channels == 1 && sfx->soundCompressed == qtrue) {
++	if( info.channels == 1 ) { // always ADPCM: a quarter of the memory
+ 		sfx->soundCompressionMethod = 1;
+ 		sfx->soundData = NULL;
+ 		sfx->soundLength = ResampleSfxRaw( samples, info.channels, info.rate, info.width, info.samples, data + info.dataofs );
+diff -Nur orig/efcode/client/snd_mix.c cut/efcode/client/snd_mix.c
+--- orig/efcode/client/snd_mix.c
++++ cut/efcode/client/snd_mix.c
+@@ -405,50 +405,98 @@
+ 	}
+ }
+ 
++/*
++====================
++S_DecodedSamples
++
++The mixer paints the same 0.15 seconds again in each frame, with what is new.
++This keeps what it decoded, so that only the new part is decoded. With more
++sounds than places, those of the last frame keep theirs: a busy fight has over
++20, and taking the oldest place would leave each sound without its own.
++Gives count samples (at most PAINTBUFFER_SIZE) of a sound from offset.
++====================
++*/
++#define	DECODED_SOUNDS		24
++
++typedef struct {
++	const sfx_t		*sfx;
++	int				from, to;		// the samples that data has
++	int				used;			// the number of the frame
++	short			data[PAINTBUFFER_SIZE];
++} decodedSound_t;
++
++static decodedSound_t	s_decoded[DECODED_SOUNDS + 1];	// and one for a sound without a place
++
++void S_ForgetDecoded( const sfx_t *sfx ) {
++	int	i;
++
++	for ( i = 0 ; i < DECODED_SOUNDS ; i++ ) {
++		if ( s_decoded[i].sfx == sfx ) {
++			s_decoded[i].sfx = NULL;
++		}
++	}
++}
++
++static const short *S_DecodedSamples( const sfx_t *sfx, int offset, int count ) {
++	static int			frame, painted;
++	decodedSound_t		*d = NULL, *oldest = s_decoded;
++	const sndBuffer		*chunk;
++	int					i, n, at;
++
++	if ( painted != s_paintedtime ) {
++		painted = s_paintedtime;
++		frame++;
++	}
++	for ( i = 0 ; i < DECODED_SOUNDS ; i++ ) {
++		if ( s_decoded[i].sfx == sfx && s_decoded[i].from <= offset && offset <= s_decoded[i].to ) {
++			d = &s_decoded[i];
++			break;
++		}
++		if ( s_decoded[i].used < oldest->used ) {
++			oldest = &s_decoded[i];
++		}
++	}
++	if ( !d ) {
++		d = oldest->used < frame - 1 || !oldest->used ? oldest : &s_decoded[DECODED_SOUNDS];
++		d->sfx = sfx;
++		d->from = d->to = offset;
++	}
++	d->used = frame;
++	if ( offset + count - d->from > PAINTBUFFER_SIZE ) {
++		memmove( d->data, d->data + offset - d->from, ( d->to - offset ) * sizeof( short ) );
++		d->from = offset;
++	}
++	if ( d->to < offset + count ) {
++		chunk = sfx->soundData;
++		for ( at = d->to ; chunk && at >= SND_CHUNK_SIZE*4 ; at -= SND_CHUNK_SIZE*4 ) {
++			chunk = chunk->next;
++		}
++		for ( ; chunk && d->to < offset + count ; d->to += n, at = 0, chunk = chunk->next ) {
++			n = MIN( offset + count - d->to, SND_CHUNK_SIZE*4 - at );
++			S_AdpcmRead( chunk, at, n, d->data + d->to - d->from );
++		}
++	}
++	return d->data + offset - d->from;
++}
++
+ void S_PaintChannelFromADPCM( channel_t *ch, sfx_t *sc, int count, int sampleOffset, int bufferOffset ) {
+-	int						data;
+-	int						leftvol, rightvol;
++	const int				leftvol = ch->leftvol*snd_vol, rightvol = ch->rightvol*snd_vol;
++	portable_samplepair_t	*samp = &paintbuffer[ bufferOffset ];
++	const short				*samples;
+ 	int						i;
+-	portable_samplepair_t	*samp;
+-	sndBuffer				*chunk;
+-	short					*samples;
+-
+-	leftvol = ch->leftvol*snd_vol;
+-	rightvol = ch->rightvol*snd_vol;
+-
+-	i = 0;
+-	samp = &paintbuffer[ bufferOffset ];
+-	chunk = sc->soundData;
+ 
+ 	if (ch->doppler) {
+ 		sampleOffset = sampleOffset*ch->oldDopplerScale;
+ 	}
+-
+-	while (sampleOffset>=(SND_CHUNK_SIZE*4)) {
+-		chunk = chunk->next;
+-		sampleOffset -= (SND_CHUNK_SIZE*4);
+-		i++;
++	count = MIN( count, sc->soundLength - sampleOffset );	// the doppler effect can go past the end
++	if ( sampleOffset < 0 || count <= 0 ) {
++		return;
+ 	}
+ 
+-	if (i!=sfxScratchIndex || sfxScratchPointer != sc) {
+-		S_AdpcmGetSamples( chunk, sfxScratchBuffer );
+-		sfxScratchIndex = i;
+-		sfxScratchPointer = sc;
+-	}
+-
+-	samples = sfxScratchBuffer;
+-
+-	for ( i=0 ; i<count ; i++ ) {
+-		data  = samples[sampleOffset++];
+-		samp[i].left += (data * leftvol)>>8;
+-		samp[i].right += (data * rightvol)>>8;
+-
+-		if (sampleOffset == SND_CHUNK_SIZE*4) {
+-			chunk = chunk->next;
+-			S_AdpcmGetSamples( chunk, sfxScratchBuffer);
+-			sampleOffset = 0;
+-			sfxScratchIndex++;
+-		}
++	samples = S_DecodedSamples( sc, sampleOffset, count );
++	for ( i = 0 ; i < count ; i++ ) {
++		samp[i].left += (samples[i] * leftvol)>>8;
++		samp[i].right += (samples[i] * rightvol)>>8;
+ 	}
+ }
+ 
+diff -Nur orig/efcode/client/snd_public.h cut/efcode/client/snd_public.h
+--- orig/efcode/client/snd_public.h
++++ cut/efcode/client/snd_public.h
+@@ -40,7 +40,7 @@
+ 
+ // raw stream for movie audio (Bink and RoQ), apart from the music on stream 0 and VoIP
+ // on 1..MAX_CLIENTS*2, so an in-game movie can play while the music is paused
+-#define S_RAW_STREAM_CINEMATIC	( MAX_CLIENTS * 2 + 1 )
++#define S_RAW_STREAM_CINEMATIC	1
+ 
+ // stop all sounds and the background track
+ void S_StopAllSounds( void );
+diff -Nur orig/efcode/q3_ui/ui_servers2.c cut/efcode/q3_ui/ui_servers2.c
+--- orig/efcode/q3_ui/ui_servers2.c
++++ cut/efcode/q3_ui/ui_servers2.c
+@@ -32,7 +32,7 @@
+ #include "ui_local.h"
+ 
+ 
+-#define MAX_GLOBALSERVERS		128
++#define MAX_GLOBALSERVERS		64
+ #define MAX_PINGREQUESTS		32
+ #define MAX_ADDRESSLENGTH		64
+ #define MAX_HOSTNAMELENGTH		22
+diff -Nur orig/efcode/qcommon/cmd.c cut/efcode/qcommon/cmd.c
+--- orig/efcode/qcommon/cmd.c
++++ cut/efcode/qcommon/cmd.c
+@@ -24,7 +24,7 @@
+ #include "q_shared.h"
+ #include "qcommon.h"
+ 
+-#define	MAX_CMD_BUFFER  128*1024
++#define	MAX_CMD_BUFFER  64*1024
+ #define	MAX_CMD_LINE	1024
+ 
+ typedef struct {
+diff -Nur orig/efcode/qcommon/cm_load.c cut/efcode/qcommon/cm_load.c
+--- orig/efcode/qcommon/cm_load.c
++++ cut/efcode/qcommon/cm_load.c
+@@ -223,14 +223,14 @@
+ =================
+ */
+ void CM_BoundBrush( cbrush_t *b ) {
+-	b->bounds[0][0] = -b->sides[0].plane->dist;
+-	b->bounds[1][0] = b->sides[1].plane->dist;
++	b->bounds[0][0] = -SIDE_PLANE( &b->sides[0] )->dist;
++	b->bounds[1][0] = SIDE_PLANE( &b->sides[1] )->dist;
+ 
+-	b->bounds[0][1] = -b->sides[2].plane->dist;
+-	b->bounds[1][1] = b->sides[3].plane->dist;
++	b->bounds[0][1] = -SIDE_PLANE( &b->sides[2] )->dist;
++	b->bounds[1][1] = SIDE_PLANE( &b->sides[3] )->dist;
+ 
+-	b->bounds[0][2] = -b->sides[4].plane->dist;
+-	b->bounds[1][2] = b->sides[5].plane->dist;
++	b->bounds[0][2] = -SIDE_PLANE( &b->sides[4] )->dist;
++	b->bounds[1][2] = SIDE_PLANE( &b->sides[5] )->dist;
+ }
+ 
+ 
+@@ -435,12 +435,14 @@
+ 
+ 	for ( i=0 ; i<count ; i++, in++, out++) {
+ 		num = LittleLong( in->planeNum );
+-		out->plane = &cm.planes[num];
++		if ( num < 0 || num > 0xffff ) {
++			Com_Error( ERR_DROP, "CMod_LoadBrushSides: bad planeNum: %i", num );
++		}
++		out->planeNum = num;
+ 		out->shaderNum = LittleLong( in->shaderNum );
+-		if ( out->shaderNum < 0 || out->shaderNum >= cm.numShaders ) {
++		if ( out->shaderNum >= cm.numShaders ) {
+ 			Com_Error( ERR_DROP, "CMod_LoadBrushSides: bad shaderNum: %i", out->shaderNum );
+ 		}
+-		out->surfaceFlags = cm.shaders[out->shaderNum].surfaceFlags;
+ 	}
+ }
+ 
+@@ -456,6 +458,59 @@
+ 	Com_Memcpy (cm.entityString, cmod_base + l->fileofs, l->filelen);
+ }
+ 
++// The rows with their runs of zeros as a zero and a count, as in the files of Quake. A row is unpacked when it is asked for;
++// the last few stay.
++static int	*visRow;
++static byte	*visRows;
++static int	visHave[VIS_ROWS], visNext;
++
++static int PackRow( const byte *in, byte *out ) {
++	int i, n = 0, run;
++
++	for ( i = 0 ; i < cm.clusterBytes ; ) {
++		if ( out ) out[n] = in[i];
++		n++;
++		if ( in[i++] ) continue;
++		for ( run = 1 ; run < 255 && i < cm.clusterBytes && !in[i] ; run++ ) i++;
++		if ( out ) out[n] = run;
++		n++;
++	}
++	return n;
++}
++
++static void CM_PackVisibility( const byte *in ) {
++	int i, n = 0;
++
++	for ( i = 0 ; i < cm.numClusters ; i++ ) n += PackRow( in + i * cm.clusterBytes, NULL );
++	visRow = Hunk_Alloc( cm.numClusters * sizeof( int ), h_high );
++	cm.visibility = Hunk_Alloc( n, h_high );
++	for ( i = n = 0 ; i < cm.numClusters ; i++ ) {
++		visRow[i] = n;
++		n += PackRow( in + i * cm.clusterBytes, cm.visibility + n );
++	}
++	visRows = Hunk_Alloc( VIS_ROWS * cm.clusterBytes, h_high );
++	for ( i = 0 ; i < VIS_ROWS ; i++ ) visHave[i] = -1;
++}
++
++byte *CM_VisibilityRow( int cluster ) {
++	int i;
++	const byte *in;
++	byte *out, *end;
++
++	for ( i = 0 ; i < VIS_ROWS ; i++ ) {
++		if ( visHave[i] == cluster ) return visRows + i * cm.clusterBytes;
++	}
++	i = visNext++ % VIS_ROWS;
++	visHave[i] = cluster;
++	in = cm.visibility + visRow[cluster];
++	out = visRows + i * cm.clusterBytes, end = out + cm.clusterBytes;
++	while ( out < end ) {
++		if ( ( *out++ = *in++ ) ) continue;
++		for ( i = *in++ ; i > 1 ; i-- ) *out++ = 0;
++	}
++	return end - cm.clusterBytes;
++}
++
+ /*
+ =================
+ CMod_LoadVisibility
+@@ -476,10 +531,9 @@
+ 	buf = cmod_base + l->fileofs;
+ 
+ 	cm.vised = qtrue;
+-	cm.visibility = Hunk_Alloc( len, h_high );
+ 	cm.numClusters = LittleLong( ((int *)buf)[0] );
+ 	cm.clusterBytes = LittleLong( ((int *)buf)[1] );
+-	Com_Memcpy (cm.visibility, buf + VIS_HEADER, len - VIS_HEADER );
++	CM_PackVisibility( buf + VIS_HEADER );
+ }
+ 
+ //==================================================================
+@@ -512,6 +566,8 @@
+ 	if (verts->filelen % sizeof(*dv))
+ 		Com_Error (ERR_DROP, "MOD_LoadBmodel: funny lump size");
+ 
++	CM_PatchBuffers( qtrue );
++
+ 	// scan through all the surfaces, but only load patches,
+ 	// not planar faces
+ 	for ( i = 0 ; i < count ; i++, in++ ) {
+@@ -544,6 +600,7 @@
+ 		// create the internal facet structure
+ 		patch->pc = CM_GeneratePatchCollide( width, height, points );
+ 	}
++	CM_PatchBuffers( qfalse );
+ }
+ 
+ //==================================================================
+@@ -576,14 +633,58 @@
+ Loads in the map and all submodels
+ ==================
+ */
++// The game compares it with the one in the map's .nav and .sqd, or makes those files again, which takes long. tools/pack.py
++// puts the sum in a file, so that the badge has no need to read all of the map for it.
++static unsigned CM_MapChecksum( const char *name ) {
++	char		sumName[MAX_QPATH];
++	unsigned	sum = 0;
++	void		*file;
++	int			length;
++
++	COM_StripExtension( name, sumName, sizeof( sumName ) );
++	Q_strcat( sumName, sizeof( sumName ), ".sum" );
++	length = FS_ReadFile( sumName, &file );
++	if ( length == sizeof( sum ) ) {
++		Com_Memcpy( &sum, file, sizeof( sum ) );
++	}
++	if ( file ) {
++		FS_FreeFile( file );
++	}
++	if ( !sum ) {
++		length = FS_ReadFile( name, &file );
++		if ( !file ) {
++			Com_Error( ERR_DROP, "Couldn't load %s", name );
++		}
++		sum = LittleLong( Com_BlockChecksum( file, length ) );
++		FS_FreeFile( file );
++	}
++	return sum;
++}
++
++// The lumps from first to last as they lie in the file, for CMod_Load...(), which looks at cmod_base + fileofs. The map's
++// file is never in memory as a whole: up to 10.9 MB, for a hunk of 10.
++static void *CMod_Lumps( fileHandle_t f, const dheader_t *header, int first, int last ) {
++	const int	from = header->lumps[first].fileofs;
++	const int	size = header->lumps[last].fileofs + header->lumps[last].filelen - from;
++	void		*buf;
++
++	if ( from < 0 || size < 0 ) {
++		Com_Error( ERR_DROP, "CM_LoadMap: the lumps %i to %i are not in order", first, last );
++	}
++	buf = Hunk_AllocateTempMemory( size + 1 );
++	FS_Seek( f, from, FS_SEEK_SET );
++	if ( FS_Read( buf, size, f ) != size ) {
++		Com_Error( ERR_DROP, "CM_LoadMap: the file is too short" );
++	}
++	cmod_base = (byte *)buf - from;
++	return buf;
++}
++
+ void CM_LoadMap( const char *name, qboolean clientload, int *checksum ) {
+-	union {
+-		int				*i;
+-		void			*v;
+-	} buf;
++	void			*buf;
+ 	int				i;
+ 	dheader_t		header;
+-	int				length;
++	fileHandle_t	f;
+ 	static unsigned	last_checksum;
+ 
+ 	if ( !name || !name[0] ) {
+@@ -618,20 +719,14 @@
+ 	//
+ 	// load the file
+ 	//
+-#ifndef BSPC
+-	length = FS_ReadFile( name, &buf.v );
+-#else
+-	length = LoadQuakeFile((quakefile_t *) name, &buf.v);
+-#endif
+-
+-	if ( !buf.i ) {
++	FS_FOpenFileRead( name, &f, qtrue );
++	if ( !f || FS_Read( &header, sizeof( header ), f ) != sizeof( header ) ) {
+ 		Com_Error (ERR_DROP, "Couldn't load %s", name);
+ 	}
+ 
+-	last_checksum = LittleLong (Com_BlockChecksum (buf.i, length));
++	last_checksum = CM_MapChecksum( name );
+ 	*checksum = last_checksum;
+ 
+-	header = *(dheader_t *)buf.i;
+ 	for (i=0 ; i<sizeof(dheader_t)/4 ; i++) {
+ 		((int *)&header)[i] = LittleLong ( ((int *)&header)[i]);
+ 	}
+@@ -641,24 +736,42 @@
+ 		, name, header.version, BSP_VERSION );
+ 	}
+ 
+-	cmod_base = (byte *)buf.i;
+-
+-	// load into heap
++	// load into heap, in the order of the file: going back means to unpack it again
++	buf = CMod_Lumps( f, &header, LUMP_SHADERS, LUMP_SHADERS );
+ 	CMod_LoadShaders( &header.lumps[LUMP_SHADERS] );
+-	CMod_LoadLeafs (&header.lumps[LUMP_LEAFS]);
+-	CMod_LoadLeafBrushes (&header.lumps[LUMP_LEAFBRUSHES]);
+-	CMod_LoadLeafSurfaces (&header.lumps[LUMP_LEAFSURFACES]);
+-	CMod_LoadPlanes (&header.lumps[LUMP_PLANES]);
+-	CMod_LoadBrushSides (&header.lumps[LUMP_BRUSHSIDES]);
+-	CMod_LoadBrushes (&header.lumps[LUMP_BRUSHES]);
+-	CMod_LoadSubmodels (&header.lumps[LUMP_MODELS]);
+-	CMod_LoadNodes (&header.lumps[LUMP_NODES]);
+-	CMod_LoadEntityString (&header.lumps[LUMP_ENTITIES]);
+-	CMod_LoadVisibility( &header.lumps[LUMP_VISIBILITY] );
++	Hunk_FreeTempMemory( buf );
++	buf = CMod_Lumps( f, &header, LUMP_PLANES, LUMP_PLANES );
++	CMod_LoadPlanes( &header.lumps[LUMP_PLANES] );
++	Hunk_FreeTempMemory( buf );
++	buf = CMod_Lumps( f, &header, LUMP_LEAFS, LUMP_LEAFS );
++	CMod_LoadLeafs( &header.lumps[LUMP_LEAFS] );
++	Hunk_FreeTempMemory( buf );
++	buf = CMod_Lumps( f, &header, LUMP_NODES, LUMP_NODES );
++	CMod_LoadNodes( &header.lumps[LUMP_NODES] );
++	Hunk_FreeTempMemory( buf );
++	buf = CMod_Lumps( f, &header, LUMP_BRUSHES, LUMP_BRUSHSIDES );
++	CMod_LoadBrushSides( &header.lumps[LUMP_BRUSHSIDES] );
++	CMod_LoadBrushes( &header.lumps[LUMP_BRUSHES] );
++	Hunk_FreeTempMemory( buf );
++	buf = CMod_Lumps( f, &header, LUMP_LEAFSURFACES, LUMP_LEAFSURFACES );
++	CMod_LoadLeafSurfaces( &header.lumps[LUMP_LEAFSURFACES] );
++	Hunk_FreeTempMemory( buf );
++	buf = CMod_Lumps( f, &header, LUMP_LEAFBRUSHES, LUMP_LEAFBRUSHES );
++	CMod_LoadLeafBrushes( &header.lumps[LUMP_LEAFBRUSHES] );
++	Hunk_FreeTempMemory( buf );
++	buf = CMod_Lumps( f, &header, LUMP_MODELS, LUMP_MODELS );
++	CMod_LoadSubmodels( &header.lumps[LUMP_MODELS] );
++	Hunk_FreeTempMemory( buf );
++	buf = CMod_Lumps( f, &header, LUMP_DRAWVERTS, LUMP_SURFACES );
+ 	CMod_LoadPatches( &header.lumps[LUMP_SURFACES], &header.lumps[LUMP_DRAWVERTS] );
+-
+-	// we are NOT freeing the file, because it is cached for the ref
+-	FS_FreeFile (buf.v);
++	Hunk_FreeTempMemory( buf );
++	buf = CMod_Lumps( f, &header, LUMP_VISIBILITY, LUMP_VISIBILITY );
++	CMod_LoadVisibility( &header.lumps[LUMP_VISIBILITY] );
++	Hunk_FreeTempMemory( buf );
++	buf = CMod_Lumps( f, &header, LUMP_ENTITIES, LUMP_ENTITIES );
++	CMod_LoadEntityString( &header.lumps[LUMP_ENTITIES] );
++	Hunk_FreeTempMemory( buf );
++	FS_FCloseFile( f );
+ 
+ 	CM_InitBoxHull ();
+ 
+@@ -779,8 +892,8 @@
+ 
+ 		// brush sides
+ 		s = &cm.brushsides[cm.numBrushSides+i];
+-		s->plane = 	cm.planes + (cm.numPlanes+i*2+side);
+-		s->surfaceFlags = 0;
++		s->planeNum = cm.numPlanes+i*2+side;
++		s->shaderNum = 0xffff;
+ 
+ 		// planes
+ 		p = &box_planes[i*2];
+@@ -849,4 +962,12 @@
+ 	VectorCopy( cmod->maxs, maxs );
+ }
+ 
+-
++/*
++==================
++CM_Planes
++==================
++*/
++cplane_t *CM_Planes( int *count ) {
++	*count = cm.numPlanes;
++	return cm.planes;
++}
+diff -Nur orig/efcode/qcommon/cm_local.h cut/efcode/qcommon/cm_local.h
+--- orig/efcode/qcommon/cm_local.h
++++ cut/efcode/qcommon/cm_local.h
+@@ -56,10 +56,11 @@
+ } cmodel_t;
+ 
+ typedef struct {
+-	cplane_t	*plane;
+-	int			surfaceFlags;
+-	int			shaderNum;
++	unsigned short	planeNum;
++	unsigned short	shaderNum;	// 0xffff: a side of the box hull
+ } cbrushside_t;
++#define SIDE_PLANE( s )	( cm.planes + (s)->planeNum )
++#define SIDE_FLAGS( s )	( (s)->shaderNum == 0xffff ? 0 : cm.shaders[(s)->shaderNum].surfaceFlags )
+ 
+ typedef struct {
+ 	int			shaderNum;		// the shader that determined the contents
+@@ -133,6 +134,9 @@
+ 	int			checkcount;					// incremented on each trace
+ } clipMap_t;
+ 
++#define VIS_ROWS 16
++byte *CM_VisibilityRow( int cluster );
++
+ 
+ // keep 1/8 unit away to keep the position valid before network snapping
+ // and to avoid various numeric issues
+@@ -196,6 +200,7 @@
+ // cm_patch.c
+ 
+ struct patchCollide_s	*CM_GeneratePatchCollide( int width, int height, vec3_t *points );
++void CM_PatchBuffers( qboolean on );
+ void CM_TraceThroughPatchCollide( traceWork_t *tw, const struct patchCollide_s *pc );
+ qboolean CM_PositionTestInPatchCollide( traceWork_t *tw, const struct patchCollide_s *pc );
+ void CM_ClearLevelPatches( void );
+diff -Nur orig/efcode/qcommon/cm_patch.c cut/efcode/qcommon/cm_patch.c
+--- orig/efcode/qcommon/cm_patch.c
++++ cut/efcode/qcommon/cm_patch.c
+@@ -415,10 +415,24 @@
+ */
+ 
+ static	int				numPlanes;
+-static	patchPlane_t	planes[MAX_PATCH_PLANES];
++static	patchPlane_t	*planes;
+ 
+ static	int				numFacets;
+-static	facet_t			facets[MAX_FACETS];
++static	facet_t			*facets;	// MAX_FACETS and MAX_PATCH_PLANES, only while a map loads
++
++void CM_PatchBuffers( qboolean on ) {
++	if ( !on ) {
++		free( planes );
++		planes = NULL;
++		facets = NULL;
++	} else if ( !planes ) {
++		planes = malloc( MAX_PATCH_PLANES * sizeof( *planes ) + MAX_FACETS * sizeof( *facets ) );
++		if ( !planes ) {
++			Com_Error( ERR_DROP, "CM_PatchBuffers: no memory" );
++		}
++		facets = (facet_t *)( planes + MAX_PATCH_PLANES );
++	}
++}
+ 
+ #define	NORMAL_EPSILON	0.0001
+ #define	DIST_EPSILON	0.02
+diff -Nur orig/efcode/qcommon/cm_patch.h cut/efcode/qcommon/cm_patch.h
+--- orig/efcode/qcommon/cm_patch.h
++++ cut/efcode/qcommon/cm_patch.h
+@@ -74,11 +74,11 @@
+ } patchPlane_t;
+ 
+ typedef struct {
+-	int			surfacePlane;
+-	int			numBorders;		// 3 or four + 6 axial bevels + 4 or 3 * 4 edge bevels
+-	int			borderPlanes[4+6+16];
+-	int			borderInward[4+6+16];
+-	qboolean	borderNoAdjust[4+6+16];
++	short		surfacePlane;
++	short		numBorders;		// 3 or four + 6 axial bevels + 4 or 3 * 4 edge bevels
++	short		borderPlanes[4+6+16];
++	byte		borderInward[4+6+16];
++	byte		borderNoAdjust[4+6+16];
+ } facet_t;
+ 
+ typedef struct patchCollide_s {
+diff -Nur orig/efcode/qcommon/cm_public.h cut/efcode/qcommon/cm_public.h
+--- orig/efcode/qcommon/cm_public.h
++++ cut/efcode/qcommon/cm_public.h
+@@ -47,6 +47,7 @@
+ 						  const vec3_t origin, const vec3_t angles, int capsule );
+ 
+ byte		*CM_ClusterPVS (int cluster);
++cplane_t	*CM_Planes( int *count );	// of the map, for the renderer to share
+ 
+ int			CM_PointLeafnum( const vec3_t p );
+ 
+diff -Nur orig/efcode/qcommon/cm_test.c cut/efcode/qcommon/cm_test.c
+--- orig/efcode/qcommon/cm_test.c
++++ cut/efcode/qcommon/cm_test.c
+@@ -256,10 +256,10 @@
+ 
+ 		// see if the point is in the brush
+ 		for ( i = 0 ; i < b->numsides ; i++ ) {
+-			d = DotProduct( p, b->sides[i].plane->normal );
++			d = DotProduct( p, SIDE_PLANE( &b->sides[i] )->normal );
+ // FIXME test for Cash
+ //			if ( d >= b->sides[i].plane->dist ) {
+-			if ( d > b->sides[i].plane->dist ) {
++			if ( d > SIDE_PLANE( &b->sides[i] )->dist ) {
+ 				break;
+ 			}
+ 		}
+@@ -314,11 +314,14 @@
+ */
+ 
+ byte	*CM_ClusterPVS (int cluster) {
+-	if (cluster < 0 || cluster >= cm.numClusters || !cm.vised ) {
++	if ( !cm.vised ) {
+ 		return cm.visibility;
+ 	}
++	if (cluster < 0 || cluster >= cm.numClusters) {
++		cluster = 0;	// as it was: the first row
++	}
+ 
+-	return cm.visibility + cluster * cm.clusterBytes;
++	return CM_VisibilityRow( cluster );
+ }
+ 
+ 
+diff -Nur orig/efcode/qcommon/cm_trace.c cut/efcode/qcommon/cm_trace.c
+--- orig/efcode/qcommon/cm_trace.c
++++ cut/efcode/qcommon/cm_trace.c
+@@ -187,7 +187,7 @@
+ 		// need to test the remainder
+ 		for ( i = 6 ; i < brush->numsides ; i++ ) {
+ 			side = brush->sides + i;
+-			plane = side->plane;
++			plane = SIDE_PLANE( side );
+ 
+ 			// adjust the plane distance appropriately for radius
+ 			dist = plane->dist + tw->sphere.radius;
+@@ -212,7 +212,7 @@
+ 		// need to test the remainder
+ 		for ( i = 6 ; i < brush->numsides ; i++ ) {
+ 			side = brush->sides + i;
+-			plane = side->plane;
++			plane = SIDE_PLANE( side );
+ 
+ 			// adjust the plane distance appropriately for mins/maxs
+ 			dist = plane->dist - DotProduct( tw->offsets[ plane->signbits ], plane->normal );
+@@ -515,7 +515,7 @@
+ 		//
+ 		for (i = 0; i < brush->numsides; i++) {
+ 			side = brush->sides + i;
+-			plane = side->plane;
++			plane = SIDE_PLANE( side );
+ 
+ 			// adjust the plane distance appropriately for radius
+ 			dist = plane->dist + tw->sphere.radius;
+@@ -582,7 +582,7 @@
+ 		//
+ 		for (i = 0; i < brush->numsides; i++) {
+ 			side = brush->sides + i;
+-			plane = side->plane;
++			plane = SIDE_PLANE( side );
+ 
+ 			// adjust the plane distance appropriately for mins/maxs
+ 			dist = plane->dist - DotProduct( tw->offsets[ plane->signbits ], plane->normal );
+@@ -654,7 +654,7 @@
+ 				tw->trace.plane = *clipplane;
+ 			}
+ 			if (leadside != NULL) {
+-				tw->trace.surfaceFlags = leadside->surfaceFlags;
++				tw->trace.surfaceFlags = SIDE_FLAGS( leadside );
+ 			}
+ 			tw->trace.contents = brush->contents;
+ 		}
+diff -Nur orig/efcode/qcommon/common.c cut/efcode/qcommon/common.c
+--- orig/efcode/qcommon/common.c
++++ cut/efcode/qcommon/common.c
+@@ -23,6 +23,12 @@
+ 
+ #include "q_shared.h"
+ #include "qcommon.h"
++void ef_hunk( int size, void *who );	// host/stats.c
++void ef_hunk_clear( void );
++void ef_pool( long size );
++void ef_zone( int size, void *who );
++void ef_hunk_total( int total );
++
+ #include "cfg_overlay.h"
+ #include <setjmp.h>
+ #ifndef _WIN32
+@@ -42,9 +48,10 @@
+ #define MAX_NUM_ARGVS	50
+ 
+ #define MIN_DEDICATED_COMHUNKMEGS 1
+-#define MIN_COMHUNKMEGS		56
++#define MIN_COMHUNKMEGS		1	// was 56: tools/tour.sh and the badge give what they have
+ #define DEF_COMHUNKMEGS 	128
+-#ifdef ELITEFORCE
++#ifdef DEF_COMZONEMEGS
++#elif defined ELITEFORCE
+ #define DEF_COMZONEMEGS		32
+ #else
+ #define DEF_COMZONEMEGS		24
+@@ -875,6 +882,51 @@
+ 
+ static void Z_CheckHeap( void );
+ 
++// With the main zone full, regions of the heap join its list. A block in use,
++// with the region's size as its id, is before each of them: nothing merges
++// across it. A region goes back when all of it is free.
++#define	ZONE_REGION			(128*1024)
++#define	ZONE_REGIONS_MOST	(3*1024*1024)	// the curved surfaces of stasis2 pass through here while it loads: 1.8 MB
++#define	TAG_REGION			100
++static int	s_zoneRegions;
++
++static memblock_t *Z_AddRegion( memzone_t *zone, int size ) {
++	memblock_t	*region, *block;
++
++	size = MAX( size, ZONE_REGION );
++	if ( zone != mainzone || s_zoneRegions + size > ZONE_REGIONS_MOST
++		|| !( region = malloc( size + sizeof( *region ) ) ) ) {
++		return NULL;
++	}
++	block = region + 1;
++	region->tag = TAG_REGION;
++	region->size = sizeof( *region );
++	region->id = size;
++	region->prev = zone->blocklist.prev;
++	region->prev->next = region;
++	region->next = block;
++	block->tag = 0;
++	block->size = size;
++	block->id = ZONEID;
++	block->prev = region;
++	block->next = &zone->blocklist;
++	zone->blocklist.prev = block;
++	zone->size += size;
++	s_zoneRegions += size;
++	return block;
++}
++
++static void Z_RemoveRegion( memzone_t *zone, memblock_t *block ) {
++	memblock_t	*region = block->prev;
++
++	region->prev->next = block->next;
++	block->next->prev = region->prev;
++	zone->rover = region->prev;
++	zone->size -= block->size;
++	s_zoneRegions -= block->size;
++	free( region );
++}
++
+ /*
+ ========================
+ Z_ClearZone
+@@ -956,6 +1008,7 @@
+ 	}
+ 
+ 	zone->used -= block->size;
++	if ( zone == mainzone ) ef_zone( -block->size, NULL );
+ 	// set the block to something that should cause problems
+ 	// if it is referenced...
+ 	Com_Memset( ptr, 0xaa, block->size - sizeof( *block ) );
+@@ -983,6 +1036,10 @@
+ 		block->next = other->next;
+ 		block->next->prev = block;
+ 	}
++
++	if ( block->prev->tag == TAG_REGION && block->prev->id == block->size ) {
++		Z_RemoveRegion( zone, block );
++	}
+ }
+ 
+ 
+@@ -1056,6 +1113,10 @@
+ 	do {
+ 		if (rover == start)	{
+ 			// scaned all the way around the list
++			base = Z_AddRegion( zone, size );
++			if ( base ) {
++				break;
++			}
+ #ifdef ZONE_DEBUG
+ 			Z_LogHeap();
+ 
+@@ -1101,6 +1162,7 @@
+ 	
+ 	zone->rover = base->next;	// next allocation will start looking here
+ 	zone->used += base->size;	//
++	if ( zone == mainzone ) ef_zone( base->size, __builtin_return_address( 0 ) );
+ 	
+ 	base->id = ZONEID;
+ 
+@@ -1163,7 +1225,7 @@
+ 		if (block->next == &mainzone->blocklist) {
+ 			break;			// all blocks have been hit
+ 		}
+-		if ( (byte *)block + block->size != (byte *)block->next)
++		if ( block->next->tag != TAG_REGION && (byte *)block + block->size != (byte *)block->next)
+ 			Com_Error( ERR_FATAL, "Z_CheckHeap: block size does not touch the next block" );
+ 		if ( block->next->prev != block) {
+ 			Com_Error( ERR_FATAL, "Z_CheckHeap: next block doesn't have proper back link" );
+@@ -1390,7 +1452,7 @@
+ 		if (block->next == &mainzone->blocklist) {
+ 			break;			// all blocks have been hit	
+ 		}
+-		if ( (byte *)block + block->size != (byte *)block->next) {
++		if ( block->next->tag != TAG_REGION && (byte *)block + block->size != (byte *)block->next) {
+ 			Com_Printf ("ERROR: block size does not touch the next block\n");
+ 		}
+ 		if ( block->next->prev != block) {
+@@ -1524,9 +1586,10 @@
+ 	if ( cv->integer < DEF_COMZONEMEGS ) {
+ 		s_zoneTotal = 1024 * 1024 * DEF_COMZONEMEGS;
+ 	} else {
+-		s_zoneTotal = cv->integer * 1024 * 1024;
++		s_zoneTotal = (int)( cv->value * 1024 ) * 1024;	// also 2.5
+ 	}
+ 
++	ef_pool( s_zoneTotal + 8 );
+ 	mainzone = calloc( s_zoneTotal, 1 );
+ 	if ( !mainzone ) {
+ 		Com_Error( ERR_FATAL, "Zone data failed to allocate %i megs", s_zoneTotal / (1024*1024) );
+@@ -1649,9 +1712,10 @@
+ 		s_hunkTotal = 1024 * 1024 * nMinAlloc;
+ 	    Com_Printf(pMsg, nMinAlloc, s_hunkTotal / (1024 * 1024));
+ 	} else {
+-		s_hunkTotal = cv->integer * 1024 * 1024;
++		s_hunkTotal = (int)( cv->value * 1024 ) * 1024;
+ 	}
+ 
++	ef_pool( s_hunkTotal + 31 + 8 );
+ 	s_hunkData = calloc( s_hunkTotal + 31, 1 );
+ 	if ( !s_hunkData ) {
+ 		Com_Error( ERR_FATAL, "Hunk data failed to allocate %i megs", s_hunkTotal / (1024*1024) );
+@@ -1691,9 +1755,75 @@
+ The server calls this after the level and game VM have been loaded
+ ===================
+ */
++// With the hunk full, it goes on in pieces of the heap, until it is cleared.
++#define	HUNK_PIECE			(64*1024)
++#define	HUNK_PIECES_MOST	(5*1024*1024)
++typedef struct hunkPiece_s {
++	struct hunkPiece_s	*next;
++	int					size, used;
++} hunkPiece_t;
++static hunkPiece_t	*s_hunkPieces, *s_hunkPiecesMark;
++static int			s_hunkPiecesUsedMark;
++int					s_hunkPiecesBytes;
++
++static void *Hunk_AllocPiece( int size ) {
++	hunkPiece_t	*piece = s_hunkPieces;
++	void		*buf;
++
++	if ( !piece || piece->used + size > piece->size ) {
++		const int	bytes = MAX( size, HUNK_PIECE - (int)sizeof( *piece ) );
++
++		if ( s_hunkPiecesBytes + bytes > HUNK_PIECES_MOST || !( piece = malloc( sizeof( *piece ) + 4 + bytes ) ) ) {
++			return NULL;
++		}
++		piece->next = s_hunkPieces;
++		piece->size = bytes;
++		piece->used = 0;
++		s_hunkPieces = piece;
++		s_hunkPiecesBytes += bytes;
++	}
++	buf = (void *)PADP( (byte *)( piece + 1 ) + piece->used, 8 );
++	piece->used += size;
++	Com_Memset( buf, 0, size );
++	return buf;
++}
++
++// What the hunk will have in use when the map is complete, and how much of that
++// still has to come from the heap: textures leave room for it.
++static int	s_hunkExpected;
++
++static int Hunk_InUse( void ) {
++	return hunk_low.permanent + hunk_high.permanent + s_hunkPiecesBytes;
++}
++
++void Hunk_Expect( int bytes ) {
++	s_hunkExpected = Hunk_InUse() + bytes;
++}
++
++int Hunk_HeapNeed( void ) {
++	const int	have = MAX( Hunk_InUse(), s_hunkTotal );
++
++	return s_hunkExpected > have ? s_hunkExpected - have : 0;
++}
++
++static void Hunk_FreePieces( hunkPiece_t *until, int used ) {
++	while ( s_hunkPieces && s_hunkPieces != until ) {
++		hunkPiece_t	*piece = s_hunkPieces;
++
++		s_hunkPieces = piece->next;
++		s_hunkPiecesBytes -= piece->size;
++		free( piece );
++	}
++	if ( s_hunkPieces ) {
++		s_hunkPieces->used = used;
++	}
++}
++
+ void Hunk_SetMark( void ) {
+ 	hunk_low.mark = hunk_low.permanent;
+ 	hunk_high.mark = hunk_high.permanent;
++	s_hunkPiecesMark = s_hunkPieces;
++	s_hunkPiecesUsedMark = s_hunkPieces ? s_hunkPieces->used : 0;
+ }
+ 
+ /*
+@@ -1706,6 +1836,7 @@
+ void Hunk_ClearToMark( void ) {
+ 	hunk_low.permanent = hunk_low.temp = hunk_low.mark;
+ 	hunk_high.permanent = hunk_high.temp = hunk_high.mark;
++	Hunk_FreePieces( s_hunkPiecesMark, s_hunkPiecesUsedMark );
+ }
+ 
+ /*
+@@ -1753,8 +1884,12 @@
+ 
+ 	hunk_permanent = &hunk_low;
+ 	hunk_temp = &hunk_high;
++	s_hunkPiecesMark = NULL;
++	Hunk_FreePieces( NULL, 0 );
++	s_hunkExpected = 0;
+ 
+ 	Com_Printf( "Hunk_Clear: reset the hunk ok\n" );
++	ef_hunk_clear();
+ 	VM_Clear();
+ #ifdef HUNK_DEBUG
+ 	hunkblocks = NULL;
+@@ -1813,10 +1948,14 @@
+ 	size += sizeof(hunkblock_t);
+ #endif
+ 
+-	// round to cacheline
+-	size = (size+31)&~31;
++	// not to 32: botlib and the faces of a map ask 25000 times for a few bytes
++	size = (size+7)&~7;
+ 
+ 	if ( hunk_low.temp + hunk_high.temp + size > s_hunkTotal ) {
++		buf = Hunk_AllocPiece( size );
++		if ( buf ) {
++			return buf;
++		}
+ #ifdef HUNK_DEBUG
+ 		Hunk_Log();
+ 		Hunk_SmallLog();
+@@ -1838,6 +1977,8 @@
+ 	hunk_permanent->temp = hunk_permanent->permanent;
+ 
+ 	Com_Memset( buf, 0, size );
++	ef_hunk( size, __builtin_return_address( 0 ) );
++	ef_hunk_total( hunk_low.temp + hunk_high.temp );
+ 
+ #ifdef HUNK_DEBUG
+ 	{
+@@ -1865,6 +2006,43 @@
+ When the files-in-use count reaches zero, all temp memory will be deleted
+ =================
+ */
++// Large files while they load: from the heap.
++#define	HUNK_HEAP_MAGIC	0x89537894
++#define	HUNK_HEAP_MOST	(2*1024*1024)	// the rest of the heap is for textures
++#define	HUNK_SPARE		(1024*1024)	// with less than this free in the hunk, use the heap
++static void	*hunk_heapTemp[16];
++int	hunk_heapTempBytes;
++
++static void *Hunk_AllocateHeapTemp( int size ) {
++	if ( hunk_heapTempBytes + size > HUNK_HEAP_MOST ) {
++		return NULL;
++	}
++	for ( int i = 0; i < ARRAY_LEN( hunk_heapTemp ); i++ ) {
++		if ( !hunk_heapTemp[i] ) {
++			hunkHeader_t *hdr = malloc( size );
++			if ( !hdr ) {
++				return NULL;
++			}
++			hdr->magic = HUNK_HEAP_MAGIC;
++			hdr->size = size;
++			hunk_heapTemp[i] = hdr;
++			hunk_heapTempBytes += size;
++			return hdr + 1;
++		}
++	}
++	return NULL;
++}
++
++static void Hunk_FreeHeapTemp( void *hdr ) {
++	for ( int i = 0; i < ARRAY_LEN( hunk_heapTemp ); i++ ) {
++		if ( hunk_heapTemp[i] && ( !hdr || hunk_heapTemp[i] == hdr ) ) {
++			hunk_heapTempBytes -= ((hunkHeader_t *)hunk_heapTemp[i])->size;
++			free( hunk_heapTemp[i] );
++			hunk_heapTemp[i] = NULL;
++		}
++	}
++}
++
+ void *Hunk_AllocateTempMemory( int size ) {
+ 	void		*buf;
+ 	hunkHeader_t	*hdr;
+@@ -1882,6 +2060,12 @@
+ 
+ 	size = PAD(size, sizeof(intptr_t)) + sizeof( hunkHeader_t );
+ 
++	if ( hunk_temp->temp + hunk_permanent->permanent + size > s_hunkTotal - HUNK_SPARE ) {
++		buf = Hunk_AllocateHeapTemp( size );
++		if ( buf ) {
++			return buf;
++		}
++	}
+ 	if ( hunk_temp->temp + hunk_permanent->permanent + size > s_hunkTotal ) {
+ 		Com_Error( ERR_DROP, "Hunk_AllocateTempMemory: failed on %i", size );
+ 	}
+@@ -1900,6 +2084,7 @@
+ 
+ 	hdr = (hunkHeader_t *)buf;
+ 	buf = (void *)(hdr+1);
++	ef_hunk_total( hunk_low.temp + hunk_high.temp );
+ 
+ 	hdr->magic = HUNK_MAGIC;
+ 	hdr->size = size;
+@@ -1929,6 +2114,10 @@
+ 
+ 
+ 	hdr = ( (hunkHeader_t *)buf ) - 1;
++	if ( hdr->magic == HUNK_HEAP_MAGIC ) {
++		Hunk_FreeHeapTemp( hdr );
++		return;
++	}
+ 	if ( hdr->magic != HUNK_MAGIC ) {
+ 		Com_Error( ERR_FATAL, "Hunk_FreeTempMemory: bad magic" );
+ 	}
+@@ -1950,6 +2139,7 @@
+ 			Com_Printf( "Hunk_FreeTempMemory: not the final block\n" );
+ 		}
+ 	}
++	ef_hunk_total( hunk_low.temp + hunk_high.temp );
+ }
+ 
+ 
+@@ -1964,7 +2154,9 @@
+ */
+ void Hunk_ClearTempMemory( void ) {
+ 	if ( s_hunkData != NULL ) {
++		Hunk_FreeHeapTemp( NULL );
+ 		hunk_temp->temp = hunk_temp->permanent;
++		ef_hunk_total( hunk_low.temp + hunk_high.temp );
+ 	}
+ }
+ 
+diff -Nur orig/efcode/qcommon/cvar.c cut/efcode/qcommon/cvar.c
+--- orig/efcode/qcommon/cvar.c
++++ cut/efcode/qcommon/cvar.c
+@@ -28,7 +28,7 @@
+ cvar_t		*cvar_cheats;
+ int			cvar_modifiedFlags;
+ 
+-#define	MAX_CVARS	2048
++#define	MAX_CVARS	1024
+ cvar_t		cvar_indexes[MAX_CVARS];
+ int			cvar_numIndexes;
+ 
+@@ -1340,6 +1340,7 @@
+ void Cvar_Restart_f(void)
+ {
+ 	Cvar_Restart(qfalse);
++	Com_StartupVariable( NULL );	// badge: the sizes that main.c gives are no defaults of the player
+ }
+ 
+ /*
+diff -Nur orig/efcode/qcommon/ef_card.c cut/efcode/qcommon/ef_card.c
+--- orig/efcode/qcommon/ef_card.c
++++ cut/efcode/qcommon/ef_card.c
+@@ -0,0 +1,229 @@
++// Data that stays on the card and is read a part at a time.
++//
++// The poses of the crew are 8 to 38 MB a mission. A model that lies in its pak without compression (tools/pack.py) is
++// read in place. On the PC the owner's own paks work too: they are compressed, and a copy in memory that the
++// memory count leaves out plays the card.
++#include "q_shared.h"
++#include "qcommon.h"
++#include "ef_card.h"
++#include <stdlib.h>
++#include <fcntl.h>
++#include <unistd.h>
++
++#define MAX_CARDS 300
++#define MAX_CARD_FILES 8
++static struct { char path[MAX_OSPATH]; int fd, users; } files[MAX_CARD_FILES];
++static struct { byte *copy; int file, offset, size; qboolean used; } cards[MAX_CARDS];
++int card_reads, card_bytes, card_usec;
++
++int64_t ef_inflate_us, ef_inflate_bytes, ef_picture_us;
++int ef_pictures, ef_loads;
++int ef_world_views;
++#ifdef ESP_PLATFORM
++#include "esp_timer.h"
++#include "ef_port.h"
++int64_t ef_us( void ) { return esp_timer_get_time(); }
++#else
++#include <time.h>
++int64_t ef_us( void ) { struct timespec t; clock_gettime( CLOCK_MONOTONIC, &t ); return t.tv_sec * 1000000LL + t.tv_nsec / 1000; }
++#endif
++
++static struct { int64_t us; int calls; } parts[EF_PARTS];
++static unsigned model_card;
++static unsigned Card_Ms( void ) {
++#ifdef ESP_PLATFORM
++	ef_fastread_stats_t io;
++	ef_fastread_stats( &io );
++	return io.read_ms;
++#else
++	return 0;
++#endif
++}
++void ef_load_part_add( int part, int64_t from ) {
++	parts[part].us += ef_us() - from;
++	parts[part].calls++;
++}
++int ef_load_part( int part, int ( *load )( const char *name ), const char *name ) {
++	const int64_t from = ef_us();
++	const unsigned card = Card_Ms();
++	const int r = load( name );
++	if ( part == EF_PART_MODEL ) model_card += Card_Ms() - card;
++	ef_load_part_add( part, from );
++	return r;
++}
++void ef_load_phase( const char *done ) {
++	static int64_t from, inflate, bytes, pictures;
++	static int count;
++	static unsigned card_ms, card_kb, card_calls;
++	unsigned ms = 0, kb = 0, calls = 0;
++	const int64_t now = ef_us();
++#ifdef ESP_PLATFORM
++	ef_fastread_stats_t io;
++	ef_fastread_stats( &io );
++	ms = io.read_ms, kb = io.read_kb, calls = io.read_calls;
++#endif
++	if ( done ) {
++		const int all = ( now - from ) / 1000, unpack = ( ef_inflate_us - inflate ) / 1000, drawn = ( ef_picture_us - pictures ) / 1000;
++		Com_Printf( "load: %-16s %5i ms: card %i (%u KB in %u reads), unpacking %i (%i KB), %i pictures %i, the rest %i\n", done, all,
++			(int)( ms - card_ms ), kb - card_kb, calls - card_calls, unpack, (int)( ( ef_inflate_bytes - bytes ) / 1024 ), ef_pictures - count, drawn, all - (int)( ms - card_ms ) - unpack - drawn );
++	}
++	else ef_loads++;
++	if ( done && parts[EF_PART_MODEL].calls ) {
++		Com_Printf( "load: of it, card included: models %i ms (card %u) in %i calls, skins %i in %i, shaders %i in %i, sounds %i in %i, files %i in %i\n",
++			(int)( parts[0].us / 1000 ), model_card, parts[0].calls, (int)( parts[1].us / 1000 ), parts[1].calls, (int)( parts[2].us / 1000 ), parts[2].calls,
++			(int)( parts[3].us / 1000 ), parts[3].calls, (int)( parts[4].us / 1000 ), parts[4].calls );
++	}
++	Com_Memset( parts, 0, sizeof( parts ) );
++	model_card = 0;
++	from = now, inflate = ef_inflate_us, bytes = ef_inflate_bytes, pictures = ef_picture_us, count = ef_pictures;
++	card_ms = ms, card_kb = kb, card_calls = calls;
++}
++
++static int Card_New( void ) {
++	for ( int i = 0; i < MAX_CARDS; i++ ) {
++		if ( !cards[i].used ) {
++			Com_Memset( &cards[i], 0, sizeof( cards[i] ) );
++			cards[i].used = qtrue, cards[i].file = -1;
++			return i;
++		}
++	}
++	Com_Error( ERR_DROP, "Card_New: too many" );
++	return -1;
++}
++
++static int Card_File( const char *path ) {
++	int i, at = -1;
++	for ( i = 0; i < MAX_CARD_FILES; i++ ) {
++		if ( files[i].users && !strcmp( files[i].path, path ) ) { files[i].users++; return i; }
++		if ( !files[i].users && at < 0 ) at = i;
++	}
++	if ( at < 0 || ( files[at].fd = open( path, O_RDONLY ) ) < 0 ) return -1;
++	Q_strncpyz( files[at].path, path, sizeof( files[at].path ) );
++	files[at].users = 1;
++	return at;
++}
++
++int Card_FromPak( const char *qpath, int offset, int size ) {
++	char path[MAX_OSPATH];
++	int at, c;
++	if ( !FS_StoredAt( qpath, path, &at ) ) return -1;
++	c = Card_New();
++	cards[c].offset = at + offset, cards[c].size = size;
++	if ( ( cards[c].file = Card_File( path ) ) < 0 ) { cards[c].used = qfalse; return -1; }
++	return c;
++}
++
++int Card_Keep( const char *name, const void *data, int size ) {
++	const int c = Card_New();
++	cards[c].size = size;
++#ifndef ESP_PLATFORM
++	cards[c].copy = ef_uncounted_malloc( size + 1 );
++	Com_Memcpy( cards[c].copy, data, size );
++#else
++	// At the end of the file: a sum of the data. The same data is not written again.
++	char path[MAX_OSPATH];
++	const unsigned sum = Com_BlockChecksum( data, size );
++	unsigned had = ~sum;
++	Q_strncpyz( path, FS_BuildOSPath( Cvar_VariableString( "fs_homepath" ), "cache", name ), sizeof( path ) );
++	FS_CreatePath( path );
++	int fd = open( path, O_RDONLY );
++	if ( fd >= 0 ) {
++		if ( lseek( fd, 0, SEEK_END ) != size + 4 || lseek( fd, size, SEEK_SET ) != size || read( fd, &had, 4 ) != 4 ) had = ~sum;
++		close( fd );
++	}
++	if ( had != sum ) {
++		fd = open( path, O_WRONLY | O_CREAT | O_TRUNC, 0666 );
++		const qboolean ok = fd >= 0 && write( fd, data, size ) == size && write( fd, &sum, 4 ) == 4;
++		if ( fd >= 0 ) close( fd );
++		if ( !ok ) { cards[c].used = qfalse; return -1; }
++		Com_Printf( "%s written: %i bytes\n", path, size );
++	}
++	if ( ( cards[c].file = Card_File( path ) ) < 0 ) { cards[c].used = qfalse; return -1; }
++#endif
++	return c;
++}
++
++void Card_Read( int c, int offset, void *to, int size ) {
++	int done = 0;
++	if ( offset > cards[c].size - size ) {
++		Com_Memset( to, 0, size );
++		size = cards[c].size - offset;
++	}
++	if ( cards[c].copy ) { Com_Memcpy( to, cards[c].copy + offset, size ); return; }
++	const int fd = files[cards[c].file].fd;
++	for ( int tries = 0; tries < 3 && done < size; tries++ ) {
++		done = 0;
++		if ( lseek( fd, cards[c].offset + offset, SEEK_SET ) < 0 ) continue;
++		while ( done < size ) {
++			const int n = read( fd, (byte *)to + done, size - done );
++			if ( n <= 0 ) break;
++			done += n;
++		}
++	}
++	if ( done < size ) Com_Error( ERR_DROP, "Cannot read %s", files[cards[c].file].path );
++	card_reads++, card_bytes += size;
++}
++
++void Card_Close( int c ) {
++	if ( c < 0 || !cards[c].used ) return;
++	if ( cards[c].copy ) ef_uncounted_free( cards[c].copy );
++	if ( cards[c].file >= 0 && !--files[cards[c].file].users ) close( files[cards[c].file].fd );
++	cards[c].used = qfalse;
++}
++
++int Ready_Open( ready_t *r, const char *name, int magic, int size, int keys ) {
++	int i, head[2], all = 0;
++	free( r->all );
++	for ( i = 0; i < READY_PAKS; i++ ) {
++		if ( r->size ) Card_Close( r->card[i] );
++		r->card[i] = Card_FromPak( i ? va( "%s%i.bin", name, i ) : va( "%s.bin", name ), 0, 0x7fffffff );
++		r->count[i] = 0;
++		if ( r->card[i] < 0 ) continue;
++		Card_Read( r->card[i], 0, head, sizeof( head ) );
++		if ( head[0] == magic ) r->count[i] = head[1], all += head[1];
++	}
++	r->size = size, r->keys = keys, r->all = NULL, r->asked = r->quiet = 0;
++	return all;
++}
++
++static void Ready_All( ready_t *r ) {
++	int i, all = 0;
++	char *to;
++	for ( i = 0; i < READY_PAKS; i++ ) all += r->count[i];
++	if ( !all || !( to = r->all = malloc( all * r->size ) ) ) return;
++	for ( i = 0; i < READY_PAKS; i++ ) {
++		if ( r->count[i] ) Card_Read( r->card[i], 8, to, r->count[i] * r->size );
++		to += r->count[i] * r->size;
++	}
++}
++
++int Ready_Find( ready_t *r, const unsigned *key, void *head ) {
++	const char *part;
++	int i;
++	if ( ++r->asked > 8 && !r->all ) Ready_All( r );
++	part = r->all;
++	for ( i = 0; part && i < READY_PAKS; i++ ) part += r->count[i] * r->size;
++	for ( i = READY_PAKS - 1; i >= 0; i-- ) {	// a later pak goes before an earlier one
++		int lo = 0, hi = r->count[i] - 1;
++		if ( part ) part -= r->count[i] * r->size;
++		while ( lo <= hi ) {
++			const int mid = ( lo + hi ) / 2;
++			unsigned at[2];
++			if ( part ) Com_Memcpy( at, part + mid * r->size, sizeof( at ) );
++			else Card_Read( r->card[i], 8 + mid * r->size, at, sizeof( at ) );
++			if ( at[0] == key[0] && ( r->keys == 1 || at[1] == key[1] ) ) {
++				if ( part ) Com_Memcpy( head, part + mid * r->size, r->size );
++				else Card_Read( r->card[i], 8 + mid * r->size, head, r->size );
++				return i;
++			}
++			if ( at[0] < key[0] || ( at[0] == key[0] && r->keys == 2 && at[1] < key[1] ) ) lo = mid + 1; else hi = mid - 1;
++		}
++	}
++	return -1;
++}
++
++void Ready_Frame( ready_t *r ) {
++	r->quiet = r->asked ? 0 : r->quiet + 1;
++	r->asked = 0;
++	if ( r->all && r->quiet > 100 ) free( r->all ), r->all = NULL;
++}
+diff -Nur orig/efcode/qcommon/ef_card.h cut/efcode/qcommon/ef_card.h
+--- orig/efcode/qcommon/ef_card.h
++++ cut/efcode/qcommon/ef_card.h
+@@ -0,0 +1,44 @@
++// Data that stays on the card: poses of the crew, texts of the shaders. See ef_card.c.
++#ifndef EF_CARD_H
++#define EF_CARD_H
++int  Card_FromPak( const char *qpath, int offset, int size );	// a part of a file that lies unpacked in a pak or in a folder; -1 if it does not
++int  Card_Keep( const char *name, const void *data, int size );	// writes data to a file of this name, unless the file has it already; -1 if it cannot
++void Card_Read( int card, int offset, void *to, int size );
++void Card_Close( int card );
++
++// The heads of a file of ready textures or sounds (tools/pack.py), one in each pak: "textures.bin", "textures1.bin" and so on. A head
++// begins with the hash of the name, and the heads are sorted by it and, with two keys, by the next word. A mission needs many
++// of them in one go: then they are in memory. A single one is looked up on the card.
++#define READY_PAKS 4
++typedef struct {
++	int		card[READY_PAKS], count[READY_PAKS];
++	int		size, keys;		// of a head: its bytes, and 1 or 2 words that tell it from others
++	char	*all;			// or NULL
++	int		asked, quiet;	// since the last picture; pictures without a question
++} ready_t;
++int  Ready_Open( ready_t *r, const char *name, int magic, int size, int keys );	// how many there are
++int  Ready_Find( ready_t *r, const unsigned *key, void *head );	// the pak that has it, or -1
++void Ready_Frame( ready_t *r );
++
++// What a load is made of: ef_load_phase() writes a line for the time since the last one, with the parts of it that
++// went to the card, to inflate() and to the pictures of the loading screen. NULL: starts the clock.
++#include <stdint.h>
++int64_t ef_us( void );
++extern int64_t ef_inflate_us, ef_inflate_bytes, ef_picture_us;
++extern int ef_pictures, ef_loads;	// ef_loads: how many began
++void ef_load_phase( const char *done );
++// The calls of the player's side that load something, timed by kind; the line of the phase is followed by one with them.
++enum { EF_PART_MODEL, EF_PART_SKIN, EF_PART_SHADER, EF_PART_SOUND, EF_PART_FILE, EF_PARTS };
++int ef_load_part( int part, int ( *load )( const char *name ), const char *name );
++void ef_load_part_add( int part, int64_t from );
++#ifdef ESP_PLATFORM
++#define ef_uncounted_malloc malloc
++#define ef_uncounted_free free
++#else	// host/stats.c counts malloc(), and not this
++#include <stddef.h>
++void *__libc_malloc( size_t );
++void __libc_free( void * );
++#define ef_uncounted_malloc __libc_malloc
++#define ef_uncounted_free __libc_free
++#endif
++#endif
+diff -Nur orig/efcode/qcommon/files.c cut/efcode/qcommon/files.c
+--- orig/efcode/qcommon/files.c
++++ cut/efcode/qcommon/files.c
+@@ -217,14 +217,13 @@
+ //#define PRE_RELEASE_TADEMO
+ 
+ #define MAX_ZPATH			256
+-#define	MAX_SEARCH_PATHS	4096
++#define	MAX_SEARCH_PATHS	64
+ #define MAX_FILEHASH_SIZE	1024
+ 
+ typedef struct fileInPack_s {
+-	char					*name;		// name of the file
+-	unsigned long			pos;		// file info position in zip
+-	unsigned long			len;		// uncompress file size
+-	struct	fileInPack_s*	next;		// next file in the hash
++	unsigned int			hash;		// of the name; the pack has them in this order
++	unsigned int			pos;		// file info position in zip
++	unsigned int			len;		// uncompress file size
+ } fileInPack_t;
+ 
+ typedef struct {
+@@ -233,21 +232,23 @@
+ 	char			pakBasename[MAX_OSPATH];	// pak0
+ 	char			pakGamename[MAX_OSPATH];	// baseq3
+ 	unzFile			handle;						// handle to zip file
++	unzFile			spare;						// a second one, that lies ready for the next "unique" file
+ 	int				checksum;					// regular checksum
+ 	int				pure_checksum;				// checksum for pure
+ 	int				numfiles;					// number of files in pk3
+ 	int				referenced;					// referenced file flags
+ 	qboolean		isDownload;					// loaded from <game>/downloads/
+ 	qboolean		cmodBundled;				// a cMod pak from the app bundle (fs_cmodPaks)
+-	int				hashSize;					// hash table size (power of 2)
+-	fileInPack_t*	*hashTable;					// hash table
+-	fileInPack_t*	buildBuffer;				// buffer with the filenames etc.
++	fileInPack_t*	buildBuffer;
++	char*			names;						// in the zip's order. Only for lists of files: on the card
+ } pack_t;
+ 
+ typedef struct {
+ 	char		path[MAX_OSPATH];		// c:\quake3
+ 	char		fullpath[MAX_OSPATH];		// c:\quake3\baseq3
+ 	char		gamedir[MAX_OSPATH];	// baseq3
++	char		*folders;		// "/saves/scripts/": the folders in it, see FS_FolderIsThere
++	int			foldersAsOf;	// fs_foldersMade at that moment
+ } directory_t;
+ 
+ typedef struct searchpath_s {
+@@ -310,6 +311,7 @@
+ 	int			zipFilePos;
+ 	int			zipFileLen;
+ 	qboolean	zipFile;
++	pack_t		*pack;		// of a unique file in a pak
+ 	char		name[MAX_ZPATH];
+ } fileHandleData_t;
+ 
+@@ -442,30 +444,39 @@
+ 	return fs_loadStack;
+ }
+ 
++#include "ef_card.h"
++static const char *fs_foundIn;	// the pak of the last file that was opened
++void ef_uncounted_free( void * );
++
++// The same for upper and lower case and for all separators, as FS_FilenameCompare() has it.
++static unsigned int FS_NameHash( const char *s ) {
++	unsigned int h = 2166136261u;
++
++	for ( ; *s ; s++ ) {
++		int c = tolower( *s & 255 );
++		if ( c == '\\' || c == ':' ) c = '/';
++		h = ( h ^ c ) * 16777619u;
++	}
++	return h;
++}
++
++static fileInPack_t *FS_FindInPack( const pack_t *pack, const char *filename ) {
++	const unsigned int h = FS_NameHash( filename );
++	int lo = 0, hi = pack->numfiles;
++
++	while ( lo < hi ) {
++		const int mid = ( lo + hi ) >> 1;
++		if ( pack->buildBuffer[mid].hash < h ) lo = mid + 1;
++		else hi = mid;
++	}
++	return lo < pack->numfiles && pack->buildBuffer[lo].hash == h ? &pack->buildBuffer[lo] : NULL;
++}
++
+ /*
+ ================
+ return a hash value for the filename
+ ================
+ */
+-static long FS_HashFileName( const char *fname, int hashSize ) {
+-	int		i;
+-	long	hash;
+-	char	letter;
+-
+-	hash = 0;
+-	i = 0;
+-	while (fname[i] != '\0') {
+-		letter = tolower(fname[i]);
+-		if (letter =='.') break;				// don't include extension
+-		if (letter =='\\') letter = '/';		// damn path names
+-		if (letter == PATH_SEP) letter = '/';		// damn path names
+-		hash+=(long)(letter)*(i+119);
+-		i++;
+-	}
+-	hash = (hash ^ (hash >> 10) ^ (hash >> 20));
+-	hash &= (hashSize-1);
+-	return hash;
+-}
+ 
+ static fileHandle_t	FS_HandleForFile(void) {
+ 	int		i;
+@@ -598,6 +609,8 @@
+ Creates any directories needed to store the given filename
+ ============
+ */
++static int fs_foldersMade;	// counts up with each FS_CreatePath
++
+ qboolean FS_CreatePath (char *OSPath) {
+ 	char	*ofs;
+ 	char	path[MAX_OSPATH];
+@@ -622,6 +635,7 @@
+ 		if (*ofs == PATH_SEP) {
+ 			// create the directory
+ 			*ofs = 0;
++			fs_foldersMade++;
+ 			if (!Sys_Mkdir (path)) {
+ 				Com_Error( ERR_FATAL, "FS_CreatePath: failed to create path \"%s\"",
+ 					path );
+@@ -959,6 +973,11 @@
+ 	return qtrue;
+ }
+ 
++static void FS_KeepHandle( unzFile z, pack_t *pak ) {
++	if ( pak && !pak->spare ) pak->spare = z;
++	else unzClose( z );
++}
++
+ /*
+ ==============
+ FS_FCloseFile
+@@ -977,7 +996,7 @@
+ 	if (fsh[f].zipFile == qtrue) {
+ 		unzCloseCurrentFile( fsh[f].handleFiles.file.z );
+ 		if ( fsh[f].handleFiles.unique ) {
+-			unzClose( fsh[f].handleFiles.file.z );
++			FS_KeepHandle( fsh[f].handleFiles.file.z, fsh[f].pack );
+ 		}
+ 		Com_Memset( &fsh[f], 0, sizeof( fsh[f] ) );
+ 		return;
+@@ -1217,6 +1236,47 @@
+ 
+ /*
+ ===========
++FS_FolderIsThere
++
++Whether the first folder of a name is in this directory at all. A load asks for thousands of files that are only in a pak or
++nowhere (each voice line that a character does not have), and on an SD card each fopen() that fails costs about a millisecond.
++===========
++*/
++static qboolean FS_FolderIsThere( directory_t *dir, const char *filename )
++{
++	const char	*end = strpbrk( filename, "/\\" );
++	char		name[MAX_QPATH];
++
++	if ( !end || end == filename || end - filename > (int)sizeof( name ) - 3 ) {
++		return qtrue;
++	}
++	if ( !dir->folders || dir->foldersAsOf != fs_foldersMade ) {
++		char	ospath[MAX_OSPATH], **list;
++		int		i, n = 0, size = 2;
++
++		Com_sprintf( ospath, sizeof( ospath ), "%s/%s", dir->path, dir->gamedir );
++		list = Sys_ListFiles( ospath, "/", NULL, &n, qfalse );
++		for ( i = 0; i < n; i++ ) {
++			size += strlen( list[i] ) + 1;
++		}
++		if ( dir->folders ) {
++			Z_Free( dir->folders );
++		}
++		dir->folders = Z_Malloc( size );
++		strcpy( dir->folders, "/" );
++		for ( i = 0; i < n; i++ ) {
++			Q_strcat( dir->folders, size, list[i] );
++			Q_strcat( dir->folders, size, "/" );
++		}
++		Sys_FreeFileList( list );
++		dir->foldersAsOf = fs_foldersMade;
++	}
++	Com_sprintf( name, sizeof( name ), "/%.*s/", (int)( end - filename ), filename );
++	return Q_stristr( dir->folders, name ) != NULL;
++}
++
++/*
++===========
+ FS_FOpenFileReadDir
+ 
+ Tries opening file "filename" in searchpath "search"
+@@ -1272,38 +1332,17 @@
+ 		// is the element a pak file?
+ 		if(search->pack)
+ 		{
+-			hash = FS_HashFileName(filename, search->pack->hashSize);
+-
+-			if(search->pack->hashTable[hash])
+-			{
+-				// look through all the pak file elements
+-				pak = search->pack;
+-				pakFile = pak->hashTable[hash];
+-
+-				do
+-				{
+-					// case and separator insensitive comparisons
+-					if(!FS_FilenameCompare(pakFile->name, filename))
+-					{
+-						// found it!
+-						if(pakFile->len)
+-							return pakFile->len;
+-						else
+-						{
+-							// It's not nice, but legacy code depends
+-							// on positive value if file exists no matter
+-							// what size
+-							return 1;
+-						}
+-					}
+-
+-					pakFile = pakFile->next;
+-				} while(pakFile != NULL);
++			pakFile = FS_FindInPack( search->pack, filename );
++			if ( pakFile ) {
++				// It's not nice, but legacy code depends on positive value if file exists no matter what size
++				return pakFile->len ? pakFile->len : 1;
+ 			}
+ 		}
+ 		else if(search->dir)
+ 		{
+ 			dir = search->dir;
++			if (!FS_FolderIsThere(dir, filename))
++				return 0;
+ 
+ 			netpath = FS_BuildOSPath(dir->path, dir->gamedir, filename);
+ 			filep = Sys_FOpen(netpath, "rb");
+@@ -1329,9 +1368,8 @@
+ 	// is the element a pak file?
+ 	if(search->pack)
+ 	{
+-		hash = FS_HashFileName(filename, search->pack->hashSize);
+-
+-		if(search->pack->hashTable[hash])
++		pakFile = FS_FindInPack( search->pack, filename );
++		if ( pakFile )
+ 		{
+ 			// disregard if it doesn't match one of the allowed pure pak files
+ 			if(!unpure && !FS_PakIsPure(search->pack))
+@@ -1342,12 +1380,8 @@
+ 
+ 			// look through all the pak file elements
+ 			pak = search->pack;
+-			pakFile = pak->hashTable[hash];
+ 
+-			do
+ 			{
+-				// case and separator insensitive comparisons
+-				if(!FS_FilenameCompare(pakFile->name, filename))
+ 				{
+ 					// found it!
+ 
+@@ -1381,7 +1415,10 @@
+ 					if(uniqueFILE)
+ 					{
+ 						// open a new file on the pakfile
+-						fsh[*file].handleFiles.file.z = unzOpen(pak->pakFilename);
++						// Kept from the last one: on the badge an open walks the whole FAT chain of the pak, 20 ms each time.
++						fsh[*file].handleFiles.file.z = pak->spare ? pak->spare : unzOpen(pak->pakFilename);
++						pak->spare = NULL;
++						fsh[*file].pack = pak;
+ 
+ 						if(fsh[*file].handleFiles.file.z == NULL)
+ 							Com_Error(ERR_FATAL, "Couldn't open %s", pak->pakFilename);
+@@ -1399,6 +1436,7 @@
+ 					unzOpenCurrentFile(fsh[*file].handleFiles.file.z);
+ 					fsh[*file].zipFilePos = pakFile->pos;
+ 					fsh[*file].zipFileLen = pakFile->len;
++					fs_foundIn = pak->pakFilename;
+ 
+ 					if(fs_debug->integer)
+ 					{
+@@ -1408,9 +1446,7 @@
+ 
+ 					return pakFile->len;
+ 				}
+-
+-				pakFile = pakFile->next;
+-			} while(pakFile != NULL);
++			}
+ 		}
+ 	}
+ 	else if(search->dir)
+@@ -1439,6 +1475,11 @@
+ 		}
+ 
+ 		dir = search->dir;
++		if (!FS_FolderIsThere(dir, filename))
++		{
++			*file = 0;
++			return -1;
++		}
+ 
+ 		netpath = FS_BuildOSPath(dir->path, dir->gamedir, filename);
+ 		filep = Sys_FOpen(netpath, "rb");
+@@ -1466,6 +1507,21 @@
+ 	return -1;
+ }
+ 
++// Where a file lies on the card, if it is in a pak without compression or in a folder (ef_card.c).
++qboolean FS_StoredAt( const char *qpath, char *ospath, int *offset ) {
++	fileHandle_t	f;
++	qboolean		found = qfalse;
++
++	if ( FS_FOpenFileRead( qpath, &f, qfalse ) <= 0 || !f ) return qfalse;
++	if ( fsh[f].zipFile ) {
++		*offset = unzStoredAt( fsh[f].handleFiles.file.z );
++		found = *offset > 0;
++		if ( found ) Q_strncpyz( ospath, fs_foundIn, MAX_OSPATH );
++	}
++	FS_FCloseFile( f );
++	return found;
++}
++
+ /*
+ ===========
+ FS_FOpenFileRead
+@@ -2153,6 +2209,11 @@
+ 			}
+ 		}
+ 
++		extern int unzSeekStored( unzFile file, unsigned long to );
++		if ( unzSeekStored( fsh[f].handleFiles.file.z, origin == FS_SEEK_SET ? remainder : currentPosition + remainder ) == 0 ) {
++			return offset;
++		}
++
+ 		switch( origin ) {
+ 			case FS_SEEK_SET:
+ 				if ( remainder == currentPosition ) {
+@@ -2238,11 +2299,8 @@
+ 
+ 	for ( search = fs_searchpaths ; search ; search = search->next ) {
+ 		//
+-		if (search->pack) {
+-			hash = FS_HashFileName(filename, search->pack->hashSize);
+-		}
+ 		// is the element a pak file?
+-		if ( search->pack && search->pack->hashTable[hash] ) {
++		if ( search->pack && FS_FindInPack( search->pack, filename ) ) {
+ 			// disregard if it doesn't match one of the allowed pure pak files
+ 			if ( !FS_PakIsPure(search->pack) ) {
+ 				continue;
+@@ -2250,17 +2308,10 @@
+ 
+ 			// look through all the pak file elements
+ 			pak = search->pack;
+-			pakFile = pak->hashTable[hash];
+-			do {
+-				// case and separator insensitive comparisons
+-				if ( !FS_FilenameCompare( pakFile->name, filename ) ) {
+-					if (pChecksum) {
+-						*pChecksum = pak->pure_checksum;
+-					}
+-					return 1;
+-				}
+-				pakFile = pakFile->next;
+-			} while(pakFile != NULL);
++			if (pChecksum) {
++				*pChecksum = pak->pure_checksum;
++			}
++			return 1;
+ 		}
+ 	}
+ 	return -1;
+@@ -2448,6 +2499,27 @@
+ 
+ /*
+ =============
++FS_ReadPart
++
++The next len bytes of an open file, in temporary memory. Free it with FS_FreeFile,
++the last one first.
++=============
++*/
++void *FS_ReadPart( fileHandle_t f, int len ) {
++	byte	*buf;
++
++	fs_loadCount++;
++	fs_loadStack++;
++	buf = Hunk_AllocateTempMemory( len + 1 );
++	if ( FS_Read( buf, len, f ) != len ) {
++		Com_Error( ERR_DROP, "FS_ReadPart: the file is too short" );
++	}
++	buf[len] = 0;
++	return buf;
++}
++
++/*
++=============
+ FS_FreeFile
+ =============
+ */
+@@ -2524,6 +2596,11 @@
+ 	return p;
+ }
+ 
++static int FS_CompareHash( const void *a, const void *b ) {
++	const unsigned int x = ((const fileInPack_t *)a)->hash, y = ((const fileInPack_t *)b)->hash;
++	return x < y ? -1 : x > y;
++}
++
+ /*
+ =================
+ FS_LoadZipFile
+@@ -2574,25 +2651,13 @@
+ 
+ 	// The pack's index (and the pack itself) lives outside the zone, so that
+ 	// thousands of .pk3 files don't use up com_zoneMegs; FS_FreePak frees it.
+-	buildBuffer = FS_PakAlloc( (gi.number_entry * sizeof( fileInPack_t )) + len );
+-	namePtr = ((char *) buildBuffer) + gi.number_entry * sizeof( fileInPack_t );
++	buildBuffer = FS_PakAlloc( gi.number_entry * sizeof( fileInPack_t ) );
++	namePtr = ef_uncounted_malloc( len + 1 );	// "on the card": the memory count leaves it out
+ 	fs_headerLongs = FS_PakAlloc( ( gi.number_entry + 1 ) * sizeof(int) );
+ 	fs_headerLongs[ fs_numHeaderLongs++ ] = LittleLong( fs_checksumFeed );
+ 
+-	// get the hash table size from the number of files in the zip
+-	// because lots of custom pk3 files have less than 32 or 64 files
+-	for (i = 1; i <= MAX_FILEHASH_SIZE; i <<= 1) {
+-		if (i > gi.number_entry) {
+-			break;
+-		}
+-	}
+-
+-	pack = FS_PakAlloc( sizeof( pack_t ) + i * sizeof(fileInPack_t *) );
+-	pack->hashSize = i;
+-	pack->hashTable = (fileInPack_t **) (((char *) pack) + sizeof( pack_t ));
+-	for(i = 0; i < pack->hashSize; i++) {
+-		pack->hashTable[i] = NULL;
+-	}
++	pack = FS_PakAlloc( sizeof( pack_t ) );
++	pack->names = namePtr;
+ 
+ 	Q_strncpyz( pack->pakFilename, zipfile, sizeof( pack->pakFilename ) );
+ 	Q_strncpyz( pack->pakBasename, basename, sizeof( pack->pakBasename ) );
+@@ -2616,15 +2681,12 @@
+ 			fs_headerLongs[fs_numHeaderLongs++] = LittleLong(file_info.crc);
+ 		}
+ 		Q_strlwr( filename_inzip );
+-		hash = FS_HashFileName(filename_inzip, pack->hashSize);
+-		buildBuffer[i].name = namePtr;
+-		strcpy( buildBuffer[i].name, filename_inzip );
++		buildBuffer[i].hash = FS_NameHash( filename_inzip );
++		strcpy( namePtr, filename_inzip );
+ 		namePtr += strlen(filename_inzip) + 1;
+ 		// store the file position in the zip
+ 		buildBuffer[i].pos = unzGetOffset(uf);
+ 		buildBuffer[i].len = file_info.uncompressed_size;
+-		buildBuffer[i].next = pack->hashTable[hash];
+-		pack->hashTable[hash] = &buildBuffer[i];
+ 		unzGoToNextFile(uf);
+ 	}
+ 
+@@ -2636,6 +2698,12 @@
+ 	free(fs_headerLongs);
+ 
+ 	pack->buildBuffer = buildBuffer;
++	qsort( buildBuffer, pack->numfiles, sizeof( *buildBuffer ), FS_CompareHash );
++	for ( i = 1 ; i < pack->numfiles ; i++ ) {
++		if ( buildBuffer[i].hash == buildBuffer[i - 1].hash ) {
++			Com_Printf( S_COLOR_YELLOW "%s: two names with the hash %08x\n", zipfile, buildBuffer[i].hash );
++		}
++	}
+ 	return pack;
+ }
+ 
+@@ -2650,7 +2718,12 @@
+ static void FS_FreePak(pack_t *thepak)
+ {
+ 	unzClose(thepak->handle);
++	if ( thepak->spare ) unzClose( thepak->spare );
++	for ( int i = 0; i < MAX_FILE_HANDLES; i++ ) {	// a file that is still open closes its own handle later
++		if ( fsh[i].pack == thepak ) fsh[i].pack = NULL;
++	}
+ 	free(thepak->buildBuffer);
++	ef_uncounted_free(thepak->names);
+ 	free(thepak);
+ }
+ 
+@@ -2764,7 +2837,7 @@
+ 	int				extensionLength;
+ 	int				length, pathDepth, temp;
+ 	pack_t			*pak;
+-	fileInPack_t	*buildBuffer;
++	char			*nextName;
+ 	char			zpath[MAX_ZPATH];
+ 
+ 	if ( !fs_searchpaths ) {
+@@ -2807,13 +2880,14 @@
+ 
+ 			// look through all the pak file elements
+ 			pak = search->pack;
+-			buildBuffer = pak->buildBuffer;
++			nextName = pak->names;
+ 			for (i = 0; i < pak->numfiles; i++) {
+ 				char	*name;
+ 				int		zpathLen, depth;
+ 
+ 				// check for directory match
+-				name = buildBuffer[i].name;
++				name = nextName;
++				nextName += strlen( name ) + 1;
+ 				//
+ 				if (filter) {
+ 					// case insensitive
+@@ -3870,7 +3944,11 @@
+ 		if(p->pack)
+ 			FS_FreePak(p->pack);
+ 		if (p->dir)
++		{
++			if (p->dir->folders)
++				Z_Free(p->dir->folders);
+ 			Z_Free(p->dir);
++		}
+ 
+ 		Z_Free(p);
+ 	}
+@@ -4249,6 +4327,11 @@
+ 	searchpath_t	*path;
+ 	pack_t		*curpack;
+ 	unsigned int foundPak = 0;
++	int at;
++	char ospath[MAX_OSPATH];
++
++	// One pak that tools/pack.py made from the owner's paks: its sum is its own
++	if ( FS_StoredAt( "textures.bin", ospath, &at ) ) return;
+ 
+ 	for( path = fs_searchpaths; path; path = path->next )
+ 	{
+@@ -4992,6 +5075,33 @@
+ 
+ /*
+ ================
++FS_NeedFullGame
++
++The port is for owners of the full game only: Raven's agreement for the game code says so (raven/LICENSE.txt). The
++demo and a part of the paks do not have all missions of the campaign.
++================
++*/
++static void FS_NeedFullGame( void ) {
++	static const char	missions[] = "tutorial borg1 borg2 borg3 borg4 borg5 borg6 dn1 dn2 dn3 dn4 dn5 dn6 dn8 "
++		"forge1 forge2 forge3 forge4 forge5 forgeboss scav1 scav2 scav3 scav3b scav4 scav5 scavboss stasis1 stasis2 stasis3 "
++		"voy1 voy2 voy3 voy4 voy5 voy6 voy7 voy8 voy9 voy13 voy14 voy15 voy16 voy17 voy20";
++	const char	*at = missions;
++	char		name[MAX_QPATH];
++	int			len;
++
++	for ( ; *at; at += len + ( at[len] == ' ' ) ) {
++		len = strcspn( at, " " );
++		Com_sprintf( name, sizeof( name ), "maps/%.*s.bsp", len, at );
++		if ( FS_FileIsInPAK( name, NULL ) != 1 ) {
++			Com_Error( ERR_FATAL, "This is not the full game:\n%s is missing.\n\n"
++				"The app is only for use with the full\nversion of the game. Make its files anew\n"
++				"from your own copy (tools/make-data.sh).", name );
++		}
++	}
++}
++
++/*
++================
+ FS_InitFilesystem
+ 
+ Called only at initial startup, not when the filesystem
+@@ -5045,6 +5155,7 @@
+ #endif
+ 		Com_Error( ERR_FATAL, "Couldn't load default.cfg" );
+ 	}
++	FS_NeedFullGame();
+ 
+ 	Q_strncpyz(lastValidBase, fs_basepath->string, sizeof(lastValidBase));
+ 	Q_strncpyz(lastValidComBaseGame, com_basegame->string, sizeof(lastValidComBaseGame));
+diff -Nur orig/efcode/qcommon/msg.c cut/efcode/qcommon/msg.c
+--- orig/efcode/qcommon/msg.c
++++ cut/efcode/qcommon/msg.c
+@@ -1970,6 +1970,7 @@
+ 	}
+ }
+ 
++#if 0	// what msg_huffTree was made from
+ int msg_hData[256] = {
+ 250315,			// 0
+ 41193,			// 1
+@@ -2228,18 +2229,66 @@
+ 11457,			// 254
+ 13504,			// 255
+ };
++#endif
+ 
+-void MSG_initHuffman( void ) {
+-	int i,j;
++// The tree that msg_hData gives when each byte is added as often as it says,
++// the left child first; -1 has two children. Nothing changes it later.
++static const short msg_huffTree[] = {
++	-1, -1, -1, -1, -1, -1, -1, -1, -1, 208, -1, -1, 256, 247, 243, -1,
++	70, 146, 117, 195, -1, -1, 6, 65, -1, 101, -1, -1, 71, 90, -1, -1,
++	241, 45, 18, -1, -1, -1, 126, 2, -1, -1, 105, -1, 91, -1, 251, 245,
++	125, -1, -1, -1, 237, 108, -1, -1, 17, -1, 219, 249, 95, -1, -1, -1,
++	176, 168, 199, -1, 47, -1, -1, 223, 227, 19, -1, -1, -1, -1, 67, -1,
++	-1, 34, 62, -1, 107, 141, 255, -1, -1, -1, -1, -1, 43, 185, 160, -1,
++	40, -1, 217, 215, -1, 192, 31, -1, 9, -1, 139, -1, 24, 46, -1, -1,
++	-1, -1, 110, 113, 130, -1, -1, -1, -1, 163, 201, 80, -1, 15, -1, 41,
++	181, 3, -1, 104, -1, -1, 97, -1, 61, -1, 187, 179, 66, 0, -1, -1,
++	-1, -1, -1, -1, -1, 134, -1, 142, -1, 211, 189, -1, 102, -1, -1, 221,
++	239, -1, 165, 177, -1, -1, 68, 4, -1, -1, -1, 169, 235, 55, 121, -1,
++	-1, -1, 5, -1, 225, -1, 59, 231, -1, 69, -1, 224, -1, 167, 244, -1,
++	-1, -1, -1, 157, 233, 144, 53, -1, -1, -1, 229, 44, -1, 85, 75, -1,
++	57, 200, -1, -1, -1, 196, 232, -1, 129, 10, -1, -1, -1, 119, -1, -1,
++	226, 183, 58, 116, -1, -1, 14, -1, -1, 213, 252, -1, 159, 209, -1, 115,
++	-1, -1, 153, 250, -1, 161, 37, -1, -1, -1, -1, -1, -1, -1, 248, 238,
++	93, 112, -1, -1, -1, 202, 155, -1, 149, 171, -1, -1, 180, 242, -1, 205,
++	36, -1, 16, 127, 8, -1, -1, -1, -1, -1, 54, -1, 212, 38, -1, -1,
++	191, 253, -1, 25, 218, -1, -1, 143, -1, 175, 206, -1, -1, 173, 35, -1,
++	214, 39, 13, -1, -1, -1, -1, -1, 207, 246, -1, 204, 166, -1, -1, 81,
++	188, 76, -1, 194, -1, -1, 210, 164, -1, 20, 222, -1, -1, -1, -1, 151,
++	178, 72, -1, 106, -1, 216, 220, 131, -1, -1, -1, -1, -1, -1, -1, -1,
++	203, 186, 193, 133, -1, 29, 49, -1, -1, -1, -1, 228, 236, -1, 60, 23,
++	122, -1, -1, -1, 73, 190, -1, 145, 27, -1, -1, 154, 170, -1, 86, 182,
++	-1, -1, 12, -1, 52, -1, -1, 33, 230, -1, 84, 184, -1, -1, -1, -1,
++	42, 87, -1, 162, 79, 111, -1, 123, -1, 96, -1, 63, 21, -1, -1, -1,
++	11, -1, 120, -1, -1, 174, 89, 140, -1, -1, -1, -1, 148, 22, -1, 156,
++	152, -1, -1, 26, 77, 98, -1, -1, -1, 150, 172, -1, 82, 83, -1, 94,
++	-1, 28, 158, 1, -1, -1, -1, -1, -1, -1, 56, -1, 234, 198, 135, -1,
++	114, -1, 92, -1, 78, 197, -1, 48, -1, 136, 137, -1, -1, -1, 118, -1,
++	100, 51, -1, 138, -1, -1, 88, 74, -1, 240, 147, 32, -1, -1, -1, -1,
++	132, -1, 109, 99, -1, -1, 30, 103, 64, -1, 254, -1, 124, 50, -1, 128,
++	7,
++};
+ 
+-	msgInit = qtrue;
+-	Huff_Init(&msgHuff);
+-	for(i=0;i<256;i++) {
+-		for (j=0;j<msg_hData[i];j++) {
+-			Huff_addRef(&msgHuff.compressor,	(byte)i);			// Do update
+-			Huff_addRef(&msgHuff.decompressor,	(byte)i);			// Do update
+-		}
++static const short *MSG_HuffNode( huff_t *huff, node_t *parent, node_t **link, const short *from ) {
++	node_t	*node = &huff->nodeList[huff->blocNode++];
++
++	*link = node;
++	node->parent = parent;
++	if ( *from >= 0 ) {
++		node->symbol = *from;
++		huff->loc[*from] = node;
++		return from + 1;
+ 	}
++	node->symbol = HMAX + 1;	// INTERNAL_NODE
++	from = MSG_HuffNode( huff, node, &node->left, from + 1 );
++	return MSG_HuffNode( huff, node, &node->right, from );
++}
++
++void MSG_initHuffman( void ) {
++	msgInit = qtrue;
++	Com_Memset( &msgHuff, 0, sizeof( msgHuff ) );
++	MSG_HuffNode( &msgHuff.compressor, NULL, &msgHuff.compressor.tree, msg_huffTree );
++	MSG_HuffNode( &msgHuff.decompressor, NULL, &msgHuff.decompressor.tree, msg_huffTree );
+ }
+ 
+ /*
+diff -Nur orig/efcode/qcommon/net_chan.c cut/efcode/qcommon/net_chan.c
+--- orig/efcode/qcommon/net_chan.c
++++ cut/efcode/qcommon/net_chan.c
+@@ -539,7 +539,7 @@
+ 
+ // there needs to be enough loopback messages to hold a complete
+ // gamestate of maximum size
+-#define	MAX_LOOPBACK	16
++#define	MAX_LOOPBACK	2
+ 
+ typedef struct {
+ 	byte	data[MAX_PACKETLEN];
+diff -Nur orig/efcode/qcommon/net_ip.c cut/efcode/qcommon/net_ip.c
+--- orig/efcode/qcommon/net_ip.c
++++ cut/efcode/qcommon/net_ip.c
+@@ -1709,8 +1709,17 @@
+ Sleeps msec or until something happens on the network
+ ====================
+ */
++#ifndef ESP_PLATFORM
++int ef_clock;	// Sys_Milliseconds
++#endif
+ void NET_Sleep(int msec)
+ {
++#ifndef ESP_PLATFORM
++	if (ef_clock > 0) {
++		ef_clock += msec;
++		return;
++	}
++#endif
+ #ifdef HAVE_POLL
+ 	struct pollfd fds[3];
+ 	int retval;
+diff -Nur orig/efcode/qcommon/qcommon.h cut/efcode/qcommon/qcommon.h
+--- orig/efcode/qcommon/qcommon.h
++++ cut/efcode/qcommon/qcommon.h
+@@ -134,7 +134,7 @@
+ #define NET_DISABLEMCAST        0x08
+ 
+ 
+-#define	PACKET_BACKUP	32	// number of old messages that must be kept on client and
++#define	PACKET_BACKUP	4	// number of old messages that must be kept on client and
+ 							// server for delta comrpession and ping estimation
+ #define	PACKET_MASK		(PACKET_BACKUP-1)
+ 
+@@ -144,7 +144,7 @@
+ 
+ #define	PORT_ANY			-1
+ 
+-#define	MAX_RELIABLE_COMMANDS	64			// max string commands buffered for restransmit
++#define	MAX_RELIABLE_COMMANDS	8			// max string commands buffered for restransmit
+ 
+ typedef enum {
+ 	NA_BAD = 0,					// an address lookup failed
+@@ -726,6 +726,7 @@
+ long		FS_SV_FOpenFileRead( const char *filename, fileHandle_t *fp );
+ void	FS_SV_Rename( const char *from, const char *to, qboolean safe );
+ long		FS_FOpenFileRead( const char *qpath, fileHandle_t *file, qboolean uniqueFILE );
++qboolean	FS_StoredAt( const char *qpath, char *ospath, int *offset );	// ef_card.c
+ // if uniqueFILE is true, then a new FILE will be fopened even if the file
+ // is found in an already open pak file.  If uniqueFILE is false, you must call
+ // FS_FCloseFile instead of fclose, otherwise the pak FILE would be improperly closed
+@@ -740,6 +741,8 @@
+ int		FS_Write( const void *buffer, int len, fileHandle_t f );
+ 
+ int		FS_Read( void *buffer, int len, fileHandle_t f );
++void	*FS_ReadPart( fileHandle_t f, int len );
++// the next len bytes of a file, in memory that FS_FreeFile frees
+ // properly handles partial reads and reads from other dlls
+ 
+ void	FS_FCloseFile( fileHandle_t f );
+@@ -1055,6 +1058,8 @@
+ 
+ void Hunk_Clear( void );
+ void Hunk_ClearToMark( void );
++void Hunk_Expect( int bytes );
++int Hunk_HeapNeed( void );
+ void Hunk_SetMark( void );
+ qboolean Hunk_CheckMark( void );
+ void Hunk_ClearTempMemory( void );
+diff -Nur orig/efcode/qcommon/q_shared.c cut/efcode/qcommon/q_shared.c
+--- orig/efcode/qcommon/q_shared.c
++++ cut/efcode/qcommon/q_shared.c
+@@ -1025,7 +1025,7 @@
+ */
+ char	* QDECL va( char *format, ... ) {
+ 	va_list		argptr;
+-	static char string[2][32000]; // in case va is called by nested functions
++	static char string[2][10240]; // in case va is called by nested functions
+ 	static int	index = 0;
+ 	char		*buf;
+ 
+diff -Nur orig/efcode/qcommon/q_shared.h cut/efcode/qcommon/q_shared.h
+--- orig/efcode/qcommon/q_shared.h
++++ cut/efcode/qcommon/q_shared.h
+@@ -1542,10 +1542,10 @@
+ 
+ 
+ 
+-#define	MAX_GLOBAL_SERVERS				4096
+-#define	MAX_OTHER_SERVERS					128
+-#define MAX_PINGREQUESTS					32
+-#define MAX_SERVERSTATUSREQUESTS	16
++#define	MAX_GLOBAL_SERVERS 1
++#define	MAX_OTHER_SERVERS 1
++#define MAX_PINGREQUESTS 1
++#define MAX_SERVERSTATUSREQUESTS	2
+ 
+ #define SAY_ALL		0
+ #define SAY_TEAM	1
+diff -Nur orig/efcode/qcommon/unzip.c cut/efcode/qcommon/unzip.c
+--- orig/efcode/qcommon/unzip.c
++++ cut/efcode/qcommon/unzip.c
+@@ -44,6 +44,7 @@
+ #include "../qcommon/q_shared.h"
+ #include "../qcommon/qcommon.h"
+ #include "unzip.h"
++#include "ef_card.h"
+ 
+ #ifndef local
+ #  define local static
+@@ -1273,6 +1274,25 @@
+ 
+     while (pfile_in_zip_read_info->stream.avail_out>0)
+     {
++        if ((pfile_in_zip_read_info->stream.avail_in==0) && pfile_in_zip_read_info->compression_method==0 && !s->encrypted &&
++            pfile_in_zip_read_info->stream.avail_out>=UNZ_BUFSIZE)
++        {
++            /* Stored, and much of it: straight to where it goes */
++            const uInt all = pfile_in_zip_read_info->stream.avail_out;
++            if (ZSEEK(pfile_in_zip_read_info->z_filefunc, pfile_in_zip_read_info->filestream,
++                      pfile_in_zip_read_info->pos_in_zipfile + pfile_in_zip_read_info->byte_before_the_zipfile,
++                      ZLIB_FILEFUNC_SEEK_SET)!=0 ||
++                ZREAD(pfile_in_zip_read_info->z_filefunc, pfile_in_zip_read_info->filestream,
++                      pfile_in_zip_read_info->stream.next_out, all)!=all)
++                return UNZ_ERRNO;
++            pfile_in_zip_read_info->pos_in_zipfile += all;
++            pfile_in_zip_read_info->rest_read_compressed -= all;
++            pfile_in_zip_read_info->rest_read_uncompressed -= all;
++            pfile_in_zip_read_info->stream.next_out += all;
++            pfile_in_zip_read_info->stream.avail_out = 0;
++            pfile_in_zip_read_info->stream.total_out += all;
++            return iRead + all;
++        }
+         if ((pfile_in_zip_read_info->stream.avail_in==0) &&
+             (pfile_in_zip_read_info->rest_read_compressed>0))
+         {
+@@ -1317,7 +1337,7 @@
+ 
+         if ((pfile_in_zip_read_info->compression_method==0) || (pfile_in_zip_read_info->raw))
+         {
+-            uInt uDoCopy,i ;
++            uInt uDoCopy;
+ 
+             if ((pfile_in_zip_read_info->stream.avail_in == 0) &&
+                 (pfile_in_zip_read_info->rest_read_compressed == 0))
+@@ -1329,13 +1349,7 @@
+             else
+                 uDoCopy = pfile_in_zip_read_info->stream.avail_in ;
+ 
+-            for (i=0;i<uDoCopy;i++)
+-                *(pfile_in_zip_read_info->stream.next_out+i) =
+-                        *(pfile_in_zip_read_info->stream.next_in+i);
+-
+-            pfile_in_zip_read_info->crc32 = crc32(pfile_in_zip_read_info->crc32,
+-                                pfile_in_zip_read_info->stream.next_out,
+-                                uDoCopy);
++            memcpy(pfile_in_zip_read_info->stream.next_out, pfile_in_zip_read_info->stream.next_in, uDoCopy);
+             pfile_in_zip_read_info->rest_read_uncompressed-=uDoCopy;
+             pfile_in_zip_read_info->stream.avail_in -= uDoCopy;
+             pfile_in_zip_read_info->stream.avail_out -= uDoCopy;
+@@ -1360,7 +1374,12 @@
+                 (pfile_in_zip_read_info->rest_read_compressed == 0))
+                 flush = Z_FINISH;
+             */
+-            err=inflate(&pfile_in_zip_read_info->stream,flush);
++            {
++                const int64_t from = ef_us();
++                err=inflate(&pfile_in_zip_read_info->stream,flush);
++                ef_inflate_us += ef_us() - from;
++                ef_inflate_bytes += pfile_in_zip_read_info->stream.total_out - uTotalOutBefore;
++            }
+ 
+             if ((err>=0) && (pfile_in_zip_read_info->stream.msg!=NULL))
+               err = Z_DATA_ERROR;
+@@ -1368,9 +1387,7 @@
+             uTotalOutAfter = pfile_in_zip_read_info->stream.total_out;
+             uOutThis = uTotalOutAfter-uTotalOutBefore;
+ 
+-            pfile_in_zip_read_info->crc32 =
+-                crc32(pfile_in_zip_read_info->crc32,bufBefore,
+-                        (uInt)(uOutThis));
++            /* no CRC: FS_FCloseFile() does not look at it, and it is a second for a map on the badge */
+ 
+             pfile_in_zip_read_info->rest_read_uncompressed -=
+                 uOutThis;
+@@ -1606,3 +1623,27 @@
+     s->current_file_ok = (err == UNZ_OK);
+     return err;
+ }
++
++/* Where the data of the open file starts in the pak, or -1 when it is compressed (files.c, FS_StoredAt) */
++/* To a place in the current file, when it is stored: 0. Not stored: -1, and nothing has changed. */
++int unzSeekStored (unzFile file, unsigned long to)
++{
++    unz_s* s=(unz_s*)file;
++    file_in_zip_read_info_s* r;
++    if (s==NULL || (r=s->pfile_in_zip_read)==NULL || s->cur_file_info.compression_method!=0 || s->encrypted)
++        return -1;
++    if (to > s->cur_file_info.uncompressed_size) to = s->cur_file_info.uncompressed_size;
++    /* what is behind the place in the file: the bytes read already, less the ones that wait in the buffer */
++    r->pos_in_zipfile = r->pos_in_zipfile - r->stream.avail_in - r->stream.total_out + to;
++    r->stream.avail_in = 0;
++    r->stream.total_out = to;
++    r->rest_read_compressed = r->rest_read_uncompressed = s->cur_file_info.uncompressed_size - to;
++    return 0;
++}
++int unzStoredAt (unzFile file)
++{
++    unz_s* s=(unz_s*)file;
++    if (s==NULL || s->pfile_in_zip_read==NULL || s->cur_file_info.compression_method!=0)
++        return -1;
++    return (int)(s->pfile_in_zip_read->pos_in_zipfile + s->pfile_in_zip_read->byte_before_the_zipfile);
++}
+diff -Nur orig/efcode/qcommon/unzip.h cut/efcode/qcommon/unzip.h
+--- orig/efcode/qcommon/unzip.h
++++ cut/efcode/qcommon/unzip.h
+@@ -345,6 +345,7 @@
+ 
+ /* Set the current file offset */
+ extern int ZEXPORT unzSetOffset (unzFile file, uLong pos);
++extern int unzStoredAt (unzFile file);
+ 
+ 
+ 
+diff -Nur orig/efcode/renderercommon/qgl.h cut/efcode/renderercommon/qgl.h
+--- orig/efcode/renderercommon/qgl.h
++++ cut/efcode/renderercommon/qgl.h
+@@ -26,7 +26,7 @@
+ #ifndef __QGL_H__
+ #define __QGL_H__
+ 
+-#ifdef USE_LOCAL_HEADERS
++#ifdef USE_INTERNAL_SDL_HEADERS
+ #	include "SDL_opengl.h"
+ #else
+ #	include <SDL_opengl.h>
+@@ -188,7 +188,6 @@
+ 	GLE(void, UniformMatrix4fv, GLint location, GLsizei count, GLboolean transpose, const GLfloat *value) \
+ 	GLE(void, ValidateProgram, GLuint program) \
+ 	GLE(void, VertexAttribPointer, GLuint index, GLint size, GLenum type, GLboolean normalized, GLsizei stride, const void *pointer) \
+-	GLE(void, VertexAttrib4fv, GLuint index, const GLfloat *values) \
+ 
+ // GL_NVX_gpu_memory_info
+ #ifndef GL_NVX_gpu_memory_info
+diff -Nur orig/efcode/renderercommon/tr_common.h cut/efcode/renderercommon/tr_common.h
+--- orig/efcode/renderercommon/tr_common.h
++++ cut/efcode/renderercommon/tr_common.h
+@@ -43,7 +43,8 @@
+ 	IMGFLAG_NO_COMPRESSION = 0x0010,
+ 	IMGFLAG_NOLIGHTSCALE   = 0x0020,
+ 	IMGFLAG_CLAMPTOEDGE    = 0x0040,
+-	IMGFLAG_GENNORMALMAP   = 0x0080,
++	IMGFLAG_SRGB           = 0x0080,
++	IMGFLAG_GENNORMALMAP   = 0x0100,
+ } imgFlags_t;
+ 
+ typedef struct image_s {
+@@ -80,13 +81,6 @@
+ extern qboolean  textureFilterAnisotropic;
+ extern int       maxAnisotropy;
+ extern float     displayAspect;
+-extern qboolean  haveClampToEdge;
+-
+-// used by shader functions, including noise in renderercommon
+-#define	FOG_TABLE_SIZE		256
+-#define FUNCTABLE_SIZE		1024
+-#define FUNCTABLE_SIZE2		10
+-#define FUNCTABLE_MASK		(FUNCTABLE_SIZE-1)
+ 
+ //
+ // cvars
+@@ -123,8 +117,8 @@
+ 
+ qboolean	R_GetModeInfo( int *width, int *height, float *windowAspect, int mode );
+ 
+-float R_NoiseGet4f( float x, float y, float z, double t );
+-int R_RandomOn( double t );
++float R_NoiseGet4f( float x, float y, float z, float t );
++int R_RandomOn( float t );
+ void  R_NoiseInit( void );
+ 
+ image_t     *R_FindImageFile( const char *name, imgType_t type, imgFlags_t flags );
+@@ -166,7 +160,7 @@
+ ====================================================================
+ */
+ 
+-void		GLimp_Init( qboolean fixedFunction );
++void		GLimp_Init( void );
+ void		GLimp_Shutdown( void );
+ void		GLimp_EndFrame( void );
+ 
+@@ -177,8 +171,5 @@
+ 		unsigned char green[256],
+ 		unsigned char blue[256] );
+ 
+-#ifdef USE_FLEXIBLE_DISPLAY
+-qboolean	GLimp_ResizeWindow( int width, int height );
+-#endif
+ 
+ #endif
+diff -Nur orig/efcode/renderercommon/tr_font.c cut/efcode/renderercommon/tr_font.c
+--- orig/efcode/renderercommon/tr_font.c
++++ cut/efcode/renderercommon/tr_font.c
+@@ -86,7 +86,7 @@
+ FT_Library ftLibrary = NULL;  
+ #endif
+ 
+-#define MAX_FONTS 6
++#define MAX_FONTS 1 // fonts are for Team Arena
+ static int registeredFontCount = 0;
+ static fontInfo_t registeredFont[MAX_FONTS];
+ 
+@@ -303,7 +303,7 @@
+ static byte	*fdFile;
+ 
+ int readInt( void ) {
+-	int i = ((unsigned int)fdFile[fdOffset] | ((unsigned int)fdFile[fdOffset+1]<<8) | ((unsigned int)fdFile[fdOffset+2]<<16) | ((unsigned int)fdFile[fdOffset+3]<<24));
++	int i = fdFile[fdOffset]+(fdFile[fdOffset+1]<<8)+(fdFile[fdOffset+2]<<16)+(fdFile[fdOffset+3]<<24);
+ 	fdOffset += 4;
+ 	return i;
+ }
+diff -Nur orig/efcode/renderercommon/tr_image_jpg.c cut/efcode/renderercommon/tr_image_jpg.c
+--- orig/efcode/renderercommon/tr_image_jpg.c
++++ cut/efcode/renderercommon/tr_image_jpg.c
+@@ -170,6 +170,12 @@
+    */
+   cinfo.out_color_space = JCS_RGB;
+ 
++  // The upload makes nothing larger than 256: do not unpack more than that.
++  cinfo.scale_num = cinfo.scale_denom = 1;
++  while ( cinfo.scale_denom < 8 && ( cinfo.image_width > 256 * cinfo.scale_denom || cinfo.image_height > 256 * cinfo.scale_denom ) ) {
++    cinfo.scale_denom *= 2;
++  }
++
+   /* Step 5: Start decompressor */
+ 
+   (void) jpeg_start_decompress(&cinfo);
+diff -Nur orig/efcode/renderercommon/tr_image_png.c cut/efcode/renderercommon/tr_image_png.c
+--- orig/efcode/renderercommon/tr_image_png.c
++++ cut/efcode/renderercommon/tr_image_png.c
+@@ -571,7 +571,7 @@
+ 		{
+ 			/*
+ 			 *  Rewind to the start of this adventure
+-			 *  and return unsuccessful
++			 *  and return unsuccessfull
+ 			 */
+ 
+ 			BufferedFileRewind(BF, BytesToRewind);
+@@ -754,7 +754,7 @@
+ 	ri.Free(CompressedData);
+ 
+ 	/*
+-	 *  Check if the last puff() was successful.
++	 *  Check if the last puff() was successfull.
+ 	 */
+ 
+ 	if(!((puffResult == 0) && (puffDestLen > 0)))
+diff -Nur orig/efcode/renderercommon/tr_noise.c cut/efcode/renderercommon/tr_noise.c
+--- orig/efcode/renderercommon/tr_noise.c
++++ cut/efcode/renderercommon/tr_noise.c
+@@ -22,7 +22,7 @@
+ // tr_noise.c
+ #include "tr_common.h"
+ 
+-#define NOISE_SIZE FUNCTABLE_SIZE
++#define NOISE_SIZE 256
+ #define NOISE_MASK ( NOISE_SIZE - 1 )
+ 
+ #define VAL( a ) s_noise_perm[ ( a ) & ( NOISE_MASK )]
+@@ -51,7 +51,7 @@
+ 	}
+ }
+ 
+-float R_NoiseGet4f( float x, float y, float z, double t )
++float R_NoiseGet4f( float x, float y, float z, float t )
+ {
+ 	int i;
+ 	int ix, iy, iz, it;
+@@ -94,7 +94,7 @@
+ 
+ // used in the shader functions (GF_RANDOM) to implement a quasi random flickering.
+ #define VALR( a ) s_random[ ( a ) & ( NOISE_MASK )]
+-int R_RandomOn(double t)
++int R_RandomOn(float t)
+ {
+ 	return VALR((unsigned int) floor(t));
+ }
+diff -Nur orig/efcode/renderercommon/tr_public.h cut/efcode/renderercommon/tr_public.h
+--- orig/efcode/renderercommon/tr_public.h
++++ cut/efcode/renderercommon/tr_public.h
+@@ -174,6 +174,7 @@
+ 	void	(*Cmd_ExecuteText) (int exec_when, const char *text);
+ 
+ 	byte	*(*CM_ClusterPVS)(int cluster);
++	cplane_t *(*CM_Planes)( int *count );
+ 
+ 	// visualization for debugging collision detection
+ 	void	(*CM_DrawDebugSurface)( void (*drawPoly)(int color, int numPoints, float *points) );
+@@ -183,6 +184,12 @@
+ 	int		(*FS_FileIsInPAK)( const char *name, int *pCheckSum );
+ 	long		(*FS_ReadFile)( const char *name, void **buf );
+ 	void	(*FS_FreeFile)( void *buf );
++	long	(*FS_FOpenFileRead)( const char *qpath, fileHandle_t *file, qboolean uniqueFILE );
++	int		(*FS_Seek)( fileHandle_t f, long offset, int origin );
++	void	*(*FS_ReadPart)( fileHandle_t f, int len );
++	int		(*FS_Read)( void *buffer, int len, fileHandle_t f );
++	void	(*Hunk_Expect)( int bytes );
++	void	(*FS_FCloseFile)( fileHandle_t f );
+ 	char **	(*FS_ListFiles)( const char *name, const char *extension, int *numfilesfound );
+ 	void	(*FS_FreeFileList)( char **filelist );
+ 	void	(*FS_WriteFile)( const char *qpath, const void *buffer, int size );
+diff -Nur orig/efcode/renderergl1/tr_animation.c cut/efcode/renderergl1/tr_animation.c
+--- orig/efcode/renderergl1/tr_animation.c
++++ cut/efcode/renderergl1/tr_animation.c
+@@ -50,8 +50,8 @@
+ 	frameSize = (size_t)( &((mdrFrame_t *)0)->bones[ header->numBones ] );
+ 	
+ 	// compute frame pointers
+-	newFrame = ( mdrFrame_t * ) ( ( byte * ) header + header->ofsFrames + frameSize * ent->e.frame);
+-	oldFrame = ( mdrFrame_t * ) ( ( byte * ) header + header->ofsFrames + frameSize * ent->e.oldframe);
++	newFrame = R_PoseFrame( header, ent->e.frame );
++	oldFrame = R_PoseFrame( header, ent->e.oldframe );
+ 
+ 	// cull bounding sphere ONLY if this is not an upscaled entity
+ 	if ( !ent->e.nonNormalizedAxes )
+@@ -149,7 +149,7 @@
+ 	frameSize = (size_t)( &((mdrFrame_t *)0)->bones[ header->numBones ] );
+ 
+ 	// FIXME: non-normalized axis issues
+-	mdrFrame = ( mdrFrame_t * ) ( ( byte * ) header + header->ofsFrames + frameSize * ent->e.frame);
++	mdrFrame = R_PoseFrame( header, ent->e.frame );
+ 	VectorAdd( ent->e.origin, mdrFrame->localOrigin, localOrigin );
+ 	for ( i = 1 ; i < tr.world->numfogs ; i++ ) {
+ 		fog = &tr.world->fogs[i];
+@@ -341,10 +341,8 @@
+ 
+ 	frameSize = (size_t)( &((mdrFrame_t *)0)->bones[ header->numBones ] );
+ 
+-	frame = (mdrFrame_t *)((byte *)header + header->ofsFrames +
+-		backEnd.currentEntity->e.frame * frameSize );
+-	oldFrame = (mdrFrame_t *)((byte *)header + header->ofsFrames +
+-		backEnd.currentEntity->e.oldframe * frameSize );
++	frame = R_PoseFrame( header, backEnd.currentEntity->e.frame );
++	oldFrame = R_PoseFrame( header, backEnd.currentEntity->e.oldframe );
+ 
+ 	RB_CHECKOVERFLOW( surface->numVerts, surface->numTriangles * 3 );
+ 
+diff -Nur orig/efcode/renderergl1/tr_bsp.c cut/efcode/renderergl1/tr_bsp.c
+--- orig/efcode/renderergl1/tr_bsp.c
++++ cut/efcode/renderergl1/tr_bsp.c
+@@ -34,7 +34,17 @@
+ */
+ 
+ static	world_t		s_worldData;
+-static	byte		*fileBase;
++
++// The map's file is never in memory as a whole: up to 8 MB, for a hunk of 12.
++static	dheader_t	mapHeader;
++static	byte		*lumpData[HEADER_LUMPS];
++static	int			lumpOrder[HEADER_LUMPS];	// as read, to free the last one first
++static	int			lumpsRead;
++static	qboolean	mapFileOpen;
++
++static byte *R_LumpData( const lump_t *l ) {
++	return lumpData[l - mapHeader.lumps];
++}
+ 
+ int			c_subdivisions;
+ int			c_gridVerts;
+@@ -132,8 +142,8 @@
+ ===============
+ */
+ #define	LIGHTMAP_SIZE	128
+-static	void R_LoadLightmaps( lump_t *l ) {
+-	byte		*buf, *buf_p;
++static	void R_LoadLightmaps( lump_t *l, fileHandle_t file ) {
++	byte		*buf_p;
+ 	int			len;
+ 	byte		image[LIGHTMAP_SIZE*LIGHTMAP_SIZE*4];
+ 	int			i, j;
+@@ -144,8 +154,6 @@
+ 	if ( !len ) {
+ 		return;
+ 	}
+-	buf = fileBase + l->fileofs;
+-
+ 	// we are about to upload textures
+ 	R_IssuePendingRenderCommands();
+ 
+@@ -165,7 +173,11 @@
+ 	tr.lightmaps = ri.Hunk_Alloc( tr.numLightmaps * sizeof(image_t *), h_low );
+ 	for ( i = 0 ; i < tr.numLightmaps ; i++ ) {
+ 		// expand the 24 bit on-disk to 32 bit
+-		buf_p = buf + i * LIGHTMAP_SIZE*LIGHTMAP_SIZE * 3;
++		if ( len < LIGHTMAP_SIZE * LIGHTMAP_SIZE * 3 ) {
++			break;	// the one that the hack above adds
++		}
++		len -= LIGHTMAP_SIZE * LIGHTMAP_SIZE * 3;
++		buf_p = ri.FS_ReadPart( file, LIGHTMAP_SIZE * LIGHTMAP_SIZE * 3 );
+ 
+ 		if ( r_lightmap->integer == 2 )
+ 		{	// color code by intensity as development tool	(FIXME: check range)
+@@ -205,6 +217,7 @@
+ 		tr.lightmaps[i] = R_CreateImage( va("*lightmap%d",i), image, 
+ 			LIGHTMAP_SIZE, LIGHTMAP_SIZE, IMGTYPE_COLORALPHA,
+ 			IMGFLAG_NOLIGHTSCALE | IMGFLAG_NO_COMPRESSION | IMGFLAG_CLAMPTOEDGE, 0 );
++		ri.FS_FreeFile( buf_p );
+ 	}
+ 
+ 	if ( r_lightmap->integer == 2 )	{
+@@ -243,13 +256,14 @@
+ 	if ( !len ) {
+ 		return;
+ 	}
+-	buf = fileBase + l->fileofs;
++	buf = R_LumpData( l );
+ 
+ 	s_worldData.numClusters = LittleLong( ((int *)buf)[0] );
+ 	s_worldData.clusterBytes = LittleLong( ((int *)buf)[1] );
+ 
+ 	// CM_Load should have given us the vis data to share, so
+ 	// we don't need to allocate another copy
++	tr.externalVisData = ri.CM_ClusterPVS( 0 );	// cgame loads the collision map first
+ 	if ( tr.externalVisData ) {
+ 		s_worldData.vis = tr.externalVisData;
+ 	} else {
+@@ -297,6 +311,22 @@
+ 	return shader;
+ }
+ 
++// The faces one after the other in blocks of 64 KB: the hunk would round each up to 32 bytes.
++static byte	*faceBlock;
++static int	faceLeft;
++static void *R_FaceAlloc( int size ) {
++	byte *p;
++
++	size = ( size + 3 ) & ~3;
++	if ( size > faceLeft ) {
++		faceLeft = size > 0x10000 ? size : 0x10000;
++		faceBlock = ri.Hunk_Alloc( faceLeft, h_low );
++	}
++	p = faceBlock;
++	faceBlock += size, faceLeft -= size;
++	return p;
++}
++
+ /*
+ ===============
+ ParseFace
+@@ -307,7 +337,7 @@
+ 	srfSurfaceFace_t	*cv;
+ 	int			numPoints, numIndexes;
+ 	int			lightmapNum;
+-	int			sfaceSize, ofsIndexes;
++	int			sfaceSize;
+ 
+ 	lightmapNum = LittleLong( ds->lightmapNum );
+ 
+@@ -329,39 +359,69 @@
+ 
+ 	numIndexes = LittleLong( ds->numIndexes );
+ 
+-	// create the srfSurfaceFace_t
+-	sfaceSize = ( size_t ) &((srfSurfaceFace_t *)0)->points[numPoints];
+-	ofsIndexes = sfaceSize;
+-	sfaceSize += sizeof( int ) * numIndexes;
+-
+-	cv = ri.Hunk_Alloc( sfaceSize, h_low );
+-	cv->surfaceType = SF_FACE;
+-	cv->numPoints = numPoints;
+-	cv->numIndices = numIndexes;
+-	cv->ofsIndices = ofsIndexes;
+-
+ 	verts += LittleLong( ds->firstVert );
+-	for ( i = 0 ; i < numPoints ; i++ ) {
++	indexes += LittleLong( ds->firstIndex );
++	if ( numPoints > 256 ) {
++		ri.Error( ERR_DROP, "ParseFace: %i points", numPoints );
++	}
++	{
++		vec3_t	mins, maxs;
++		vec2_t	st0, st1;
++		int		own = 0;
++		unsigned int	first, c;
++		byte	*colors, *out;
++		facePoint_t	*p;
++
++		ClearBounds( mins, maxs );
++		st0[0] = st0[1] = 1e30f, st1[0] = st1[1] = -1e30f;
++		R_ColorShiftLightingBytes( verts[0].color, (byte *)&first );
++		for ( i = 0 ; i < numPoints ; i++ ) {
++			AddPointToBounds( verts[i].xyz, mins, maxs );
++			for ( j = 0 ; j < 2 ; j++ ) {
++				if ( verts[i].st[j] < st0[j] ) st0[j] = verts[i].st[j];
++				if ( verts[i].st[j] > st1[j] ) st1[j] = verts[i].st[j];
++			}
++			R_ColorShiftLightingBytes( verts[i].color, (byte *)&c );
++			if ( c != first ) own = 1;
++		}
++		sfaceSize = offsetof( srfSurfaceFace_t, points ) + ( own ? 4 * numPoints : 4 ) + numPoints * sizeof( facePoint_t ) + numIndexes;
++		cv = R_FaceAlloc( sfaceSize );
++		cv->surfaceType = SF_FACE;
++		cv->numPoints = numPoints;
++		cv->numIndices = numIndexes;
++		cv->colors = own;
+ 		for ( j = 0 ; j < 3 ; j++ ) {
+-			cv->points[i][j] = LittleFloat( verts[i].xyz[j] );
++			cv->org[j] = (short)floor( ( mins[j] + maxs[j] ) * 0.5f );
++			if ( maxs[j] - cv->org[j] > 2046 || cv->org[j] - mins[j] > 2046 ) cv->coarse = 1;
+ 		}
+-		for ( j = 0 ; j < 2 ; j++ ) {
+-			cv->points[i][3+j] = LittleFloat( verts[i].st[j] );
+-			cv->points[i][5+j] = LittleFloat( verts[i].lightmap[j] );
++		cv->st[0] = st0[0], cv->st[1] = st0[1];
++		cv->stScale = st1[0] - st0[0] > st1[1] - st0[1] ? st1[0] - st0[0] : st1[1] - st0[1];
++		cv->stScale = cv->stScale > 0 ? cv->stScale / 65535.0f : 1.0f;
++		colors = R_FaceColors( cv );
++		p = R_FacePoints( cv );
++		for ( i = 0 ; i < numPoints ; i++, p++ ) {
++			for ( j = 0 ; j < 3 ; j++ ) {
++				p->xyz[j] = cv->coarse ? (short)floor( verts[i].xyz[j] - cv->org[j] + 0.5f )
++					: (short)( (int)floor( verts[i].xyz[j] * 16.0f + 0.5f ) - cv->org[j] * 16 );
++			}
++			for ( j = 0 ; j < 2 ; j++ ) {
++				const float l = Com_Clamp( 0, 1, verts[i].lightmap[j] );
++				p->st[j] = (unsigned short)( ( verts[i].st[j] - cv->st[j] ) / cv->stScale + 0.5f );
++				p->lightmap[j] = (unsigned short)( l * 65535.0f + 0.5f );
++			}
++			if ( own || !i ) R_ColorShiftLightingBytes( verts[i].color, colors + 4 * i );
++		}
++		out = R_FaceIndices( cv );
++		for ( i = 0 ; i < numIndexes ; i++ ) {
++			out[i] = (byte)LittleLong( indexes[ i ] );
+ 		}
+-		R_ColorShiftLightingBytes( verts[i].color, (byte *)&cv->points[i][7] );
+-	}
+-
+-	indexes += LittleLong( ds->firstIndex );
+-	for ( i = 0 ; i < numIndexes ; i++ ) {
+-		((int *)((byte *)cv + cv->ofsIndices ))[i] = LittleLong( indexes[ i ] );
+ 	}
+ 
+ 	// take the plane information from the lightmap vector
+ 	for ( i = 0 ; i < 3 ; i++ ) {
+ 		cv->plane.normal[i] = LittleFloat( ds->lightmapVecs[2][i] );
+ 	}
+-	cv->plane.dist = DotProduct( cv->points[0], cv->plane.normal );
++	cv->plane.dist = DotProduct( verts[0].xyz, cv->plane.normal );
+ 	SetPlaneSignbits( &cv->plane );
+ 	cv->plane.type = PlaneTypeForNormal( cv->plane.normal );
+ 
+@@ -570,6 +630,77 @@
+ 
+ /*
+ =================
++R_GroupGrids
++
++Curves are stitched to curves of the same level of detail group only. Links
++those, in the order of the surfaces, so that each curve need not look through
++all surfaces of the map.
++=================
++*/
++static int	*gridFirst;	// for each surface that is a curve: the first one of its group
++static int	*gridNext;	// and the next one, or -1
++// The curves' boxes, rounded outwards. Curves that share no point need not be compared point by point: in stasis2 one group
++// has a thousand curves.
++static short	(*gridBox)[6];
++
++static void R_BoxGrid( int num ) {
++	const srfGridMesh_t *grid = (srfGridMesh_t *) s_worldData.surfaces[num].data;
++	int		i;
++
++	for ( i = 0; i < 3; i++ ) {
++		gridBox[num][i] = (short)floorf( grid->meshBounds[0][i] - 0.2f );
++		gridBox[num][i+3] = (short)ceilf( grid->meshBounds[1][i] + 0.2f );
++	}
++}
++
++static qboolean R_GridsApart( int a, int b ) {
++	const short *p = gridBox[a], *q = gridBox[b];
++
++	return p[0] > q[3] || q[0] > p[3] || p[1] > q[4] || q[1] > p[4] || p[2] > q[5] || q[2] > p[5];
++}
++
++static qboolean R_SameGroup( const srfGridMesh_t *a, const srfGridMesh_t *b ) {
++	return a->lodRadius == b->lodRadius && a->lodOrigin[0] == b->lodOrigin[0] &&
++		a->lodOrigin[1] == b->lodOrigin[1] && a->lodOrigin[2] == b->lodOrigin[2];
++}
++
++static void R_GroupGrids( void ) {
++	int		heads[256];	// for each hash value the groups' first curves, chained by gridFirst
++	int		i, h, next, *at;
++
++	gridFirst = ri.Malloc( ( s_worldData.numsurfaces * 2 + 1 ) * sizeof( int ) + s_worldData.numsurfaces * sizeof( gridBox[0] ) );
++	gridBox = (short (*)[6])( gridFirst + s_worldData.numsurfaces * 2 + 1 );
++	gridNext = gridFirst + s_worldData.numsurfaces;
++	Com_Memset( heads, -1, sizeof( heads ) );
++	for ( i = s_worldData.numsurfaces - 1; i >= 0; i-- ) {
++		const srfGridMesh_t *grid = (srfGridMesh_t *) s_worldData.surfaces[i].data;
++		if ( grid->surfaceType != SF_GRID ) {
++			continue;
++		}
++		R_BoxGrid( i );
++		h = (int)( grid->lodOrigin[0] + grid->lodOrigin[1] * 3 + grid->lodOrigin[2] * 7 ) & 255;
++		for ( at = &heads[h]; *at >= 0; at = &gridFirst[*at] ) {
++			if ( R_SameGroup( grid, (srfGridMesh_t *) s_worldData.surfaces[*at].data ) ) {
++				break;
++			}
++		}
++		gridNext[i] = *at;	// in front of the group, or -1
++		gridFirst[i] = *at >= 0 ? gridFirst[*at] : -1;
++		*at = i;
++	}
++	for ( h = 0; h < 256; h++ ) {
++		for ( i = heads[h]; i >= 0; i = next ) {
++			int j;
++			next = gridFirst[i];
++			for ( j = i; j >= 0; j = gridNext[j] ) {
++				gridFirst[j] = i;
++			}
++		}
++	}
++}
++
++/*
++=================
+ R_FixSharedVertexLodError_r
+ 
+ NOTE: never sync LoD through grid edges with merged points!
+@@ -577,11 +708,12 @@
+ FIXME: write generalized version that also avoids cracks between a patch and one that meets half way?
+ =================
+ */
+-void R_FixSharedVertexLodError_r( int start, srfGridMesh_t *grid1 ) {
++void R_FixSharedVertexLodError_r( int start, int grid1num, srfGridMesh_t *grid1 ) {
+ 	int j, k, l, m, n, offset1, offset2, touch;
+ 	srfGridMesh_t *grid2;
+ 
+-	for ( j = start; j < s_worldData.numsurfaces; j++ ) {
++	for ( j = gridFirst[grid1num]; j >= 0; j = gridNext[j] ) {
++		if ( j < start || R_GridsApart( grid1num, j ) ) continue;
+ 		//
+ 		grid2 = (srfGridMesh_t *) s_worldData.surfaces[j].data;
+ 		// if this surface is not a grid
+@@ -674,7 +806,7 @@
+ 		}
+ 		if (touch) {
+ 			grid2->lodFixed = 2;
+-			R_FixSharedVertexLodError_r ( start, grid2 );
++			R_FixSharedVertexLodError_r ( start, j, grid2 );
+ 			//NOTE: this would be correct but makes things really slow
+ 			//grid2->lodFixed = 1;
+ 		}
+@@ -705,7 +837,7 @@
+ 		//
+ 		grid1->lodFixed = 2;
+ 		// recursively fix other patches in the same LOD group
+-		R_FixSharedVertexLodError_r( i + 1, grid1);
++		R_FixSharedVertexLodError_r( i + 1, i, grid1);
+ 	}
+ }
+ 
+@@ -1136,11 +1268,12 @@
+ 
+ 	numstitches = 0;
+ 	grid1 = (srfGridMesh_t *) s_worldData.surfaces[grid1num].data;
+-	for ( j = 0; j < s_worldData.numsurfaces; j++ ) {
++	for ( j = gridFirst[grid1num]; j >= 0; j = gridNext[j] ) {
+ 		//
+ 		grid2 = (srfGridMesh_t *) s_worldData.surfaces[j].data;
+ 		// if this surface is not a grid
+ 		if ( grid2->surfaceType != SF_GRID ) continue;
++		if ( R_GridsApart( grid1num, j ) ) continue;
+ 		// grids in the same LOD group should have the exact same lod radius
+ 		if ( grid1->lodRadius != grid2->lodRadius ) continue;
+ 		// grids in the same LOD group should have the exact same lod origin
+@@ -1151,6 +1284,7 @@
+ 		while (R_StitchPatches(grid1num, j))
+ 		{
+ 			numstitches++;
++			R_BoxGrid( j );
+ 		}
+ 	}
+ 	return numstitches;
+@@ -1223,6 +1357,70 @@
+ 
+ /*
+ ===============
++R_LoadSurfaceShaders
++===============
++*/
++static void R_LoadSurfaceShaders( lump_t *surfs ) {
++	const dsurface_t	*in = (void *)R_LumpData( surfs );
++	int					i, count = surfs->filelen / sizeof( *in );
++
++	for ( i = 0; i < count; i++, in++ ) {
++		const int type = LittleLong( in->surfaceType );
++		ShaderForShaderNum( in->shaderNum, type == MST_TRIANGLE_SOUP || type == MST_FLARE ? LIGHTMAP_BY_VERTEX :
++			LittleLong( in->lightmapNum ) );
++	}
++}
++
++// The vertexes of a map, 2.4 MB in the largest, come in the order of the
++// surfaces: they are read a part at a time.
++static fileHandle_t	vertsFile;
++static drawVert_t	*vertsPart;
++static int			vertsSize;				// of the part
++static int			vertsFirst, vertsHave;	// what it has
++static int			vertsLeft;				// in the file
++
++static void R_OpenVerts( const lump_t *l, int most ) {
++	vertsSize = most > 1024 ? most : 1024;
++	vertsPart = ri.Malloc( vertsSize * sizeof( *vertsPart ) );
++	vertsFirst = vertsHave = 0;
++	vertsLeft = l->filelen / sizeof( *vertsPart );
++	ri.FS_FOpenFileRead( s_worldData.name, &vertsFile, qtrue );
++	if ( !vertsFile ) {
++		ri.Error( ERR_DROP, "RE_LoadWorldMap: %s not found", s_worldData.name );
++	}
++	ri.FS_Seek( vertsFile, l->fileofs, FS_SEEK_SET );
++}
++
++static void R_CloseVerts( void ) {
++	ri.FS_FCloseFile( vertsFile );
++	ri.Free( vertsPart );
++	vertsPart = NULL;
++}
++
++// The vertexes from first on, count of them.
++static drawVert_t *R_Verts( int first, int count ) {
++	if ( first < vertsFirst || count < 0 || count > vertsSize ) {
++		ri.Error( ERR_DROP, "R_Verts: the surfaces of %s are not in order", s_worldData.name );
++	}
++	while ( first + count > vertsFirst + vertsHave ) {
++		const int	skip = first - vertsFirst < vertsHave ? first - vertsFirst : vertsHave;
++		int			n;
++
++		memmove( vertsPart, vertsPart + skip, ( vertsHave - skip ) * sizeof( *vertsPart ) );
++		vertsFirst += skip;
++		vertsHave -= skip;
++		n = vertsSize - vertsHave < vertsLeft ? vertsSize - vertsHave : vertsLeft;
++		if ( n <= 0 || ri.FS_Read( vertsPart + vertsHave, n * sizeof( *vertsPart ), vertsFile ) != n * (int)sizeof( *vertsPart ) ) {
++			ri.Error( ERR_DROP, "R_Verts: no vertex %d in %s", first + count - 1, s_worldData.name );
++		}
++		vertsHave += n;
++		vertsLeft -= n;
++	}
++	return vertsPart + first - vertsFirst;
++}
++
++/*
++===============
+ R_LoadSurfaces
+ ===============
+ */
+@@ -1233,23 +1431,27 @@
+ 	int			*indexes;
+ 	int			count;
+ 	int			numFaces, numMeshes, numTriSurfs, numFlares;
+-	int			i;
++	int			i, n, first, most;
+ 
+ 	numFaces = 0;
+ 	numMeshes = 0;
+ 	numTriSurfs = 0;
+ 	numFlares = 0;
+ 
+-	in = (void *)(fileBase + surfs->fileofs);
++	in = (void *)(R_LumpData( surfs ));
+ 	if (surfs->filelen % sizeof(*in))
+ 		ri.Error (ERR_DROP, "LoadMap: funny lump size in %s",s_worldData.name);
+ 	count = surfs->filelen / sizeof(*in);
+ 
+-	dv = (void *)(fileBase + verts->fileofs);
+ 	if (verts->filelen % sizeof(*dv))
+ 		ri.Error (ERR_DROP, "LoadMap: funny lump size in %s",s_worldData.name);
++	for ( i = most = 0 ; i < count ; i++ ) {
++		n = LittleLong( in[i].numVerts );
++		most = n > most ? n : most;
++	}
++	R_OpenVerts( verts, most );
+ 
+-	indexes = (void *)(fileBase + indexLump->fileofs);
++	indexes = (void *)(R_LumpData( indexLump ));
+ 	if ( indexLump->filelen % sizeof(*indexes))
+ 		ri.Error (ERR_DROP, "LoadMap: funny lump size in %s",s_worldData.name);
+ 
+@@ -1259,6 +1461,15 @@
+ 	s_worldData.numsurfaces = count;
+ 
+ 	for ( i = 0 ; i < count ; i++, in++, out++ ) {
++		dv = NULL;
++		n = LittleLong( in->numVerts );
++		if ( LittleLong( in->surfaceType ) == MST_PATCH && n < LittleLong( in->patchWidth ) * LittleLong( in->patchHeight ) ) {
++			ri.Error( ERR_DROP, "LoadMap: a curve without its vertexes in %s", s_worldData.name );
++		}
++		if ( n > 0 ) {
++			first = LittleLong( in->firstVert );
++			dv = R_Verts( first, n ) - first;
++		}
+ 		switch ( LittleLong( in->surfaceType ) ) {
+ 		case MST_PATCH:
+ 			ParseMesh ( in, dv, out );
+@@ -1280,12 +1491,17 @@
+ 			ri.Error( ERR_DROP, "Bad surfaceType" );
+ 		}
+ 	}
++	R_CloseVerts();
++	faceLeft = 0;
+ 
+ #ifdef PATCH_STITCHING
++	R_GroupGrids();
+ 	R_StitchAllPatches();
+ #endif
+ 
+ 	R_FixSharedVertexLodError();
++	ri.Free( gridFirst );
++	gridFirst = NULL;
+ 
+ #ifdef PATCH_STITCHING
+ 	R_MovePatchSurfacesToHunk();
+@@ -1307,7 +1523,7 @@
+ 	bmodel_t	*out;
+ 	int			i, j, count;
+ 
+-	in = (void *)(fileBase + l->fileofs);
++	in = (void *)(R_LumpData( l ));
+ 	if (l->filelen % sizeof(*in))
+ 		ri.Error (ERR_DROP, "LoadMap: funny lump size in %s",s_worldData.name);
+ 	count = l->filelen / sizeof(*in);
+@@ -1349,11 +1565,15 @@
+ */
+ static	void R_SetParent (mnode_t *node, mnode_t *parent)
+ {
+-	node->parent = parent;
+-	if (node->contents != -1)
++	node->parent = parent ? parent - s_worldData.nodes : 0xffff;
++	if (node->isLeaf)
+ 		return;
+-	R_SetParent (node->children[0], node);
+-	R_SetParent (node->children[1], node);
++	R_SetParent (s_worldData.nodes + node->u.children[0], node);
++	R_SetParent (s_worldData.nodes + node->u.children[1], node);
++}
++
++static short NodeBound( int v ) {
++	return v < -32768 ? -32768 : v > 32767 ? 32767 : v;
+ }
+ 
+ /*
+@@ -1368,7 +1588,7 @@
+ 	mnode_t 	*out;
+ 	int			numNodes, numLeafs;
+ 
+-	in = (void *)(fileBase + nodeLump->fileofs);
++	in = (void *)(R_LumpData( nodeLump ));
+ 	if (nodeLump->filelen % sizeof(dnode_t) ||
+ 		leafLump->filelen % sizeof(dleaf_t) ) {
+ 		ri.Error (ERR_DROP, "LoadMap: funny lump size in %s",s_worldData.name);
+@@ -1376,6 +1596,9 @@
+ 	numNodes = nodeLump->filelen / sizeof(dnode_t);
+ 	numLeafs = leafLump->filelen / sizeof(dleaf_t);
+ 
++	if ( numNodes + numLeafs >= 0xffff ) {
++		ri.Error( ERR_DROP, "LoadMap: %i nodes", numNodes + numLeafs );
++	}
+ 	out = ri.Hunk_Alloc ( (numNodes + numLeafs) * sizeof(*out), h_low);	
+ 
+ 	s_worldData.nodes = out;
+@@ -1387,33 +1610,31 @@
+ 	{
+ 		for (j=0 ; j<3 ; j++)
+ 		{
+-			out->mins[j] = LittleLong (in->mins[j]);
+-			out->maxs[j] = LittleLong (in->maxs[j]);
++			out->mins[j] = NodeBound( LittleLong (in->mins[j]) );
++			out->maxs[j] = NodeBound( LittleLong (in->maxs[j]) );
+ 		}
+ 	
+ 		p = LittleLong(in->planeNum);
+-		out->plane = s_worldData.planes + p;
+-
+-		out->contents = CONTENTS_NODE;	// differentiate from leafs
++		out->count = p;
+ 
+ 		for (j=0 ; j<2 ; j++)
+ 		{
+ 			p = LittleLong (in->children[j]);
+ 			if (p >= 0)
+-				out->children[j] = s_worldData.nodes + p;
++				out->u.children[j] = p;
+ 			else
+-				out->children[j] = s_worldData.nodes + numNodes + (-1 - p);
++				out->u.children[j] = numNodes + (-1 - p);
+ 		}
+ 	}
+ 	
+ 	// load leafs
+-	inLeaf = (void *)(fileBase + leafLump->fileofs);
++	inLeaf = (void *)(R_LumpData( leafLump ));
+ 	for ( i=0 ; i<numLeafs ; i++, inLeaf++, out++)
+ 	{
+ 		for (j=0 ; j<3 ; j++)
+ 		{
+-			out->mins[j] = LittleLong (inLeaf->mins[j]);
+-			out->maxs[j] = LittleLong (inLeaf->maxs[j]);
++			out->mins[j] = NodeBound( LittleLong (inLeaf->mins[j]) );
++			out->maxs[j] = NodeBound( LittleLong (inLeaf->maxs[j]) );
+ 		}
+ 
+ 		out->cluster = LittleLong(inLeaf->cluster);
+@@ -1423,9 +1644,9 @@
+ 			s_worldData.numClusters = out->cluster + 1;
+ 		}
+ 
+-		out->firstmarksurface = s_worldData.marksurfaces +
+-			LittleLong(inLeaf->firstLeafSurface);
+-		out->nummarksurfaces = LittleLong(inLeaf->numLeafSurfaces);
++		out->isLeaf = 1;
++		out->u.firstmarksurface = LittleLong(inLeaf->firstLeafSurface);
++		out->count = LittleLong(inLeaf->numLeafSurfaces);
+ 	}	
+ 
+ 	// chain decendants
+@@ -1443,7 +1664,7 @@
+ 	int		i, count;
+ 	dshader_t	*in, *out;
+ 	
+-	in = (void *)(fileBase + l->fileofs);
++	in = (void *)(R_LumpData( l ));
+ 	if (l->filelen % sizeof(*in))
+ 		ri.Error (ERR_DROP, "LoadMap: funny lump size in %s",s_worldData.name);
+ 	count = l->filelen / sizeof(*in);
+@@ -1472,7 +1693,7 @@
+ 	int		*in;
+ 	msurface_t **out;
+ 	
+-	in = (void *)(fileBase + l->fileofs);
++	in = (void *)(R_LumpData( l ));
+ 	if (l->filelen % sizeof(*in))
+ 		ri.Error (ERR_DROP, "LoadMap: funny lump size in %s",s_worldData.name);
+ 	count = l->filelen / sizeof(*in);
+@@ -1501,11 +1722,17 @@
+ 	int			count;
+ 	int			bits;
+ 	
+-	in = (void *)(fileBase + l->fileofs);
++	in = (void *)(R_LumpData( l ));
+ 	if (l->filelen % sizeof(*in))
+ 		ri.Error (ERR_DROP, "LoadMap: funny lump size in %s",s_worldData.name);
+ 	count = l->filelen / sizeof(*in);
+-	out = ri.Hunk_Alloc ( count*2*sizeof(*out), h_low);	
++	out = ri.CM_Planes( &i );	// cgame loads the collision map first
++	if ( out && i == count && !memcmp( out->normal, in->normal, sizeof( out->normal ) ) && out->dist == in->dist ) {
++		s_worldData.planes = out;
++		s_worldData.numplanes = count;
++		return;
++	}
++	out = ri.Hunk_Alloc ( count*sizeof(*out), h_low);	
+ 	
+ 	s_worldData.planes = out;
+ 	s_worldData.numplanes = count;
+@@ -1544,7 +1771,7 @@
+ 	float		d;
+ 	int			firstSide;
+ 
+-	fogs = (void *)(fileBase + l->fileofs);
++	fogs = (void *)(R_LumpData( l ));
+ 	if (l->filelen % sizeof(*fogs)) {
+ 		ri.Error (ERR_DROP, "LoadMap: funny lump size in %s",s_worldData.name);
+ 	}
+@@ -1559,13 +1786,13 @@
+ 		return;
+ 	}
+ 
+-	brushes = (void *)(fileBase + brushesLump->fileofs);
++	brushes = (void *)(R_LumpData( brushesLump ));
+ 	if (brushesLump->filelen % sizeof(*brushes)) {
+ 		ri.Error (ERR_DROP, "LoadMap: funny lump size in %s",s_worldData.name);
+ 	}
+ 	brushesCount = brushesLump->filelen / sizeof(*brushes);
+ 
+-	sides = (void *)(fileBase + sidesLump->fileofs);
++	sides = (void *)(R_LumpData( sidesLump ));
+ 	if (sidesLump->filelen % sizeof(*sides)) {
+ 		ri.Error (ERR_DROP, "LoadMap: funny lump size in %s",s_worldData.name);
+ 	}
+@@ -1677,7 +1904,7 @@
+ 	}
+ 
+ 	w->lightGridData = ri.Hunk_Alloc( l->filelen, h_low );
+-	Com_Memcpy( w->lightGridData, (void *)(fileBase + l->fileofs), l->filelen );
++	Com_Memcpy( w->lightGridData, (void *)(R_LumpData( l )), l->filelen );
+ 
+ 	// deal with overbright bits
+ 	for ( i = 0 ; i < numGridPoints ; i++ ) {
+@@ -1702,11 +1929,20 @@
+ 	w->lightGridSize[1] = 64;
+ 	w->lightGridSize[2] = 128;
+ 
+-	p = (char *)(fileBase + l->fileofs);
++	p = (char *)(R_LumpData( l ));
+ 
+ 	// store for reference by the cgame
+-	w->entityString = ri.Hunk_Alloc( l->filelen + 1, h_low );
+-	strcpy( w->entityString, p );
++	{
++		extern char *CM_EntityString( void );
++		char *same = CM_EntityString();	// cgame loads the collision map first
++
++		if ( same && !strcmp( same, p ) ) {
++			w->entityString = same;
++		} else {
++			w->entityString = ri.Hunk_Alloc( l->filelen + 1, h_low );
++			strcpy( w->entityString, p );
++		}
++	}
+ 	w->entityParsePoint = w->entityString;
+ 
+ 	token = COM_ParseExt( &p, qtrue );
+@@ -1786,20 +2022,109 @@
+ 
+ /*
+ =================
++R_ReadLumps
++
++Reads lumps of the map in one pass through the file, whatever their order in it.
++LUMP_LIGHTMAPS becomes textures on the way. Without lumps: closes the file.
++=================
++*/
++static void R_ReadLumps( const int *list, int count ) {
++	static fileHandle_t	file;
++	static int			at;		// the position in the file
++	int					i;
++
++	// go on from the last call, if these lumps are all further on in the file
++	for ( i = 0; i < count && mapFileOpen; i++ ) {
++		if ( mapHeader.lumps[list[i]].filelen > 0 && mapHeader.lumps[list[i]].fileofs < at ) {
++			ri.FS_FCloseFile( file );
++			mapFileOpen = qfalse;
++		}
++	}
++	if ( count == 0 ) {
++		if ( mapFileOpen ) {
++			ri.FS_FCloseFile( file );
++			mapFileOpen = qfalse;
++		}
++		return;
++	}
++	if ( !mapFileOpen ) {
++		ri.FS_FOpenFileRead( s_worldData.name, &file, qtrue );
++		if ( !file ) {
++			ri.Error( ERR_DROP, "RE_LoadWorldMap: %s not found", s_worldData.name );
++		}
++		mapFileOpen = qtrue;
++		at = 0;
++	}
++	while ( 1 ) {
++		const lump_t	*next = NULL;
++		int				n = 0;
++
++		for ( i = 0; i < count; i++ ) {
++			const lump_t *l = &mapHeader.lumps[list[i]];
++			if ( l->filelen > 0 && l->fileofs >= at && ( !next || l->fileofs < next->fileofs ) ) {
++				next = l;
++				n = list[i];
++			}
++		}
++		if ( !next ) {
++			break;
++		}
++		if ( next->fileofs > at ) {
++			ri.FS_Seek( file, next->fileofs - at, FS_SEEK_CUR );
++		}
++		if ( n == LUMP_LIGHTMAPS ) {
++			const int left = next->filelen % ( LIGHTMAP_SIZE * LIGHTMAP_SIZE * 3 );
++			R_LoadLightmaps( &mapHeader.lumps[n], file );
++			if ( r_vertexLight->integer || glConfig.hardwareType == GLHW_PERMEDIA2 ) {
++				at = next->fileofs;	// not read
++			} else {
++				at = next->fileofs + next->filelen - left;
++			}
++			// at least one byte further, or this lump would come again
++			if ( at == next->fileofs ) {
++				at++;
++				ri.FS_Seek( file, 1, FS_SEEK_CUR );
++			}
++		} else {
++			// of the visibility table only its sizes: R_LoadVisibility shares the rest
++			const int len = n == LUMP_VISIBILITY && ri.CM_ClusterPVS( 0 ) ? 8 : next->filelen;
++			lumpData[n] = ri.FS_ReadPart( file, len );
++			lumpOrder[lumpsRead++] = n;
++			at = next->fileofs + len;
++		}
++	}
++}
++
++static void R_FreeLumps( void ) {
++	while ( lumpsRead > 0 ) {
++		const int n = lumpOrder[--lumpsRead];
++		ri.FS_FreeFile( lumpData[n] );
++		lumpData[n] = NULL;
++	}
++}
++
++/*
++=================
+ RE_LoadWorldMap
+ 
+ Called directly from cgame
+ =================
+ */
++void R_ForgetMarks( void );
++
+ void RE_LoadWorldMap( const char *name ) {
+ 	int			i;
+ 	dheader_t	*header;
+-	union {
+-		byte *b;
+-		void *v;
+-	} buffer;
++	fileHandle_t	file;
+ 	byte		*startMarker;
++	static const int	first[] = { LUMP_SHADERS, LUMP_PLANES, LUMP_BRUSHES, LUMP_BRUSHSIDES, LUMP_LIGHTMAPS, LUMP_FOGS };
++	static const int	shaders[] = { LUMP_SURFACES };
++	static const int	surfaces[] = { LUMP_DRAWINDEXES };
++	static const int	nodes[] = { LUMP_LEAFSURFACES, LUMP_NODES, LUMP_LEAFS, LUMP_MODELS };
++	static const int	rest[] = { LUMP_VISIBILITY, LUMP_ENTITIES };
++	static const int	grid[] = { LUMP_LIGHTGRID };
+ 
++	R_ForgetMarks();
+ 	if ( tr.worldMapLoaded ) {
+ 		ri.Error( ERR_DROP, "ERROR: attempted to redundantly load world map" );
+ 	}
+@@ -1815,10 +2140,14 @@
+ 	tr.worldMapLoaded = qtrue;
+ 
+ 	// load it
+-    ri.FS_ReadFile( name, &buffer.v );
+-	if ( !buffer.b ) {
++	if ( ri.FS_FOpenFileRead( name, &file, qtrue ) < (long)sizeof( mapHeader ) || !file ) {
+ 		ri.Error (ERR_DROP, "RE_LoadWorldMap: %s not found", name);
+ 	}
++	lumpsRead = 0;	// an error may have left some
++	header = ri.FS_ReadPart( file, sizeof( mapHeader ) );
++	mapHeader = *header;
++	ri.FS_FreeFile( header );
++	ri.FS_FCloseFile( file );
+ 
+ 	// clear tr.world so if the level fails to load, the next
+ 	// try will not look at the partially loaded version
+@@ -1833,8 +2162,7 @@
+ 	startMarker = ri.Hunk_Alloc(0, h_low);
+ 	c_gridVerts = 0;
+ 
+-	header = (dheader_t *)buffer.b;
+-	fileBase = (byte *)header;
++	header = &mapHeader;
+ 
+ 	i = LittleLong (header->version);
+ 	if ( i != BSP_VERSION ) {
+@@ -1848,23 +2176,38 @@
+ 	}
+ 
+ 	// load into heap
++	R_ReadLumps( first, ARRAY_LEN( first ) );
+ 	R_LoadShaders( &header->lumps[LUMP_SHADERS] );
+-	R_LoadLightmaps( &header->lumps[LUMP_LIGHTMAPS] );
+ 	R_LoadPlanes (&header->lumps[LUMP_PLANES]);
+ 	R_LoadFogs( &header->lumps[LUMP_FOGS], &header->lumps[LUMP_BRUSHES], &header->lumps[LUMP_BRUSHSIDES] );
++	R_FreeLumps();
++	R_ReadLumps( shaders, ARRAY_LEN( shaders ) );
++	// What comes after the textures: the map takes about what its lumps have,
++	// measured on 9 maps, and the models 2.1 MB.
++	ri.Hunk_Expect( header->lumps[LUMP_DRAWVERTS].filelen + header->lumps[LUMP_SURFACES].filelen
++		+ header->lumps[LUMP_DRAWINDEXES].filelen + header->lumps[LUMP_NODES].filelen + header->lumps[LUMP_LEAFS].filelen
++		+ header->lumps[LUMP_LEAFSURFACES].filelen + header->lumps[LUMP_LIGHTGRID].filelen + 2100 * 1024 );
++	R_LoadSurfaceShaders( &header->lumps[LUMP_SURFACES] );	// and their textures
++	R_ReadLumps( surfaces, ARRAY_LEN( surfaces ) );
+ 	R_LoadSurfaces( &header->lumps[LUMP_SURFACES], &header->lumps[LUMP_DRAWVERTS], &header->lumps[LUMP_DRAWINDEXES] );
++	R_FreeLumps();
++	R_ReadLumps( nodes, ARRAY_LEN( nodes ) );
+ 	R_LoadMarksurfaces (&header->lumps[LUMP_LEAFSURFACES]);
+ 	R_LoadNodesAndLeafs (&header->lumps[LUMP_NODES], &header->lumps[LUMP_LEAFS]);
+ 	R_LoadSubmodels (&header->lumps[LUMP_MODELS]);
++	R_FreeLumps();
++	R_ReadLumps( rest, ARRAY_LEN( rest ) );
+ 	R_LoadVisibility( &header->lumps[LUMP_VISIBILITY] );
+ 	R_LoadEntities( &header->lumps[LUMP_ENTITIES] );
++	R_FreeLumps();
++	R_ReadLumps( grid, ARRAY_LEN( grid ) );
+ 	R_LoadLightGrid( &header->lumps[LUMP_LIGHTGRID] );
++	R_FreeLumps();
++	R_ReadLumps( NULL, 0 );
+ 
+ 	s_worldData.dataSize = (byte *)ri.Hunk_Alloc(0, h_low) - startMarker;
+ 
+ 	// only set tr.world now that we know the entire level has loaded properly
+ 	tr.world = &s_worldData;
+-
+-    ri.FS_FreeFile( buffer.v );
+ }
+ 
+diff -Nur orig/efcode/renderergl1/tr_cmds.c cut/efcode/renderergl1/tr_cmds.c
+--- orig/efcode/renderergl1/tr_cmds.c
++++ cut/efcode/renderergl1/tr_cmds.c
+@@ -465,6 +465,7 @@
+ 	if ( !tr.registered ) {
+ 		return;
+ 	}
++	R_PosePicture();
+ 	cmd = R_GetCommandBufferReserved( sizeof( *cmd ), 0 );
+ 	if ( !cmd ) {
+ 		return;
+diff -Nur orig/efcode/renderergl1/tr_image.c cut/efcode/renderergl1/tr_image.c
+--- orig/efcode/renderergl1/tr_image.c
++++ cut/efcode/renderergl1/tr_image.c
+@@ -21,6 +21,10 @@
+ */
+ // tr_image.c
+ #include "tr_local.h"
++#include "../qcommon/ef_card.h"
++#include "softgl.h"
++
++extern int sgl_pack_next;	// softgl.h
+ 
+ static byte			 s_intensitytable[256];
+ static unsigned char s_gammatable[256];
+@@ -570,6 +574,8 @@
+ 	GLenum		internalFormat = GL_RGB;
+ 	float		rMax = 0, gMax = 0, bMax = 0;
+ 
++	sgl_pack_next = mipmap && !lightMap;
++
+ 	//
+ 	// convert to exact power of 2 sizes
+ 	//
+@@ -842,6 +848,54 @@
+ This is the only way any image_t are created
+ ================
+ */
++typedef struct {	// a texture that tools/pack.py put in textures.bin, as softgl has it in memory
++	unsigned int name, flags;
++	unsigned short width, height, uploadWidth, uploadHeight;
++	int internalFormat, offset;
++	sgl_ready_t head;
++} readyImage_t;
++static const readyImage_t *readyNow;
++static ready_t	readyIndex;	// textures.bin of each pak
++static int		readyPak;	// that has readyNow
++
++static void R_OpenReadyImages( void ) {
++	const int n = Ready_Open( &readyIndex, "textures", 0x31544645, sizeof( readyImage_t ), 2 );
++	if ( n ) ri.Printf( PRINT_ALL, "%i textures are ready\n", n );
++}
++
++void R_ReadyFrame( void ) { Ready_Frame( &readyIndex ); }
++
++static unsigned int ReadyHash( const char *s ) {
++	unsigned int h = 2166136261u;
++	for ( ; *s ; s++ ) h = ( h ^ (unsigned char)tolower( *s ) ) * 16777619u;
++	return h;
++}
++
++static const readyImage_t *R_ReadyImage( const char *name, unsigned int flags ) {
++	static readyImage_t	r;
++	const unsigned int	key[2] = { ReadyHash( name ), flags };
++	readyPak = Ready_Find( &readyIndex, key, &r );
++	return readyPak < 0 ? NULL : &r;
++}
++
++#ifndef ESP_PLATFORM
++// EF_TEXOUT=<file>: every picture that the renderer loads, as a texture that is ready. tools/pack.py reads it.
++static void R_WriteReadyImage( const image_t *image ) {
++	const char *path = getenv( "EF_TEXOUT" );
++	static FILE *f;
++	readyImage_t r;
++	const void *data;
++	if ( !path || ( !f && !( f = fopen( path, "wb" ) ) ) ) return;
++	Com_Memset( &r, 0, sizeof( r ) );
++	data = sgl_ready_get( image->texnum, &r.head );
++	if ( !data ) return;
++	r.name = ReadyHash( image->imgName ), r.flags = image->flags;
++	r.width = image->width, r.height = image->height, r.uploadWidth = image->uploadWidth, r.uploadHeight = image->uploadHeight;
++	r.internalFormat = image->internalFormat;
++	fwrite( &r, sizeof( r ), 1, f ), fwrite( data, r.head.bytes, 1, f ), fflush( f );
++}
++#endif
++
+ image_t *R_CreateImage( const char *name, byte *pic, int width, int height,
+ 		imgType_t type, imgFlags_t flags, int internalFormat ) {
+ 	image_t		*image;
+@@ -861,7 +915,7 @@
+ 	}
+ 
+ 	image = tr.images[tr.numImages] = ri.Hunk_Alloc( sizeof( image_t ), h_low );
+-	image->texnum = 1024 + tr.numImages;
++	qglGenTextures(1, &image->texnum);
+ 	tr.numImages++;
+ 
+ 	image->type = type;
+@@ -889,7 +943,19 @@
+ 
+ 	GL_Bind(image);
+ 
+-	Upload32( (unsigned *)pic, image->width, image->height, 
++	if ( readyNow ) {
++		void *to = sgl_ready_put( image->texnum, &readyNow->head );
++		if ( to ) Card_Read( readyIndex.card[readyPak], readyNow->offset, to, readyNow->head.bytes );
++		image->internalFormat = readyNow->internalFormat;
++		image->uploadWidth = readyNow->uploadWidth, image->uploadHeight = readyNow->uploadHeight;
++		if ( flags & IMGFLAG_MIPMAP ) {
++			qglTexParameterf( GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, gl_filter_min );
++			qglTexParameterf( GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, gl_filter_max );
++		} else {
++			qglTexParameterf( GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR );
++			qglTexParameterf( GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR );
++		}
++	} else Upload32( (unsigned *)pic, image->width, image->height, 
+ 								image->flags & IMGFLAG_MIPMAP,
+ 								image->flags & IMGFLAG_PICMIP,
+ 								isLightmap,
+@@ -1056,6 +1122,13 @@
+ 		}
+ 	}
+ 
++	readyNow = R_ReadyImage( name, flags );
++	if ( readyNow ) {
++		image = R_CreateImage( name, NULL, readyNow->width, readyNow->height, type, flags, 0 );
++		readyNow = NULL;
++		return image;
++	}
++
+ 	//
+ 	// load the pic from disk
+ 	//
+@@ -1066,6 +1139,9 @@
+ 
+ 	image = R_CreateImage( ( char * ) name, pic, width, height, type, flags, 0 );
+ 	ri.Free( pic );
++#ifndef ESP_PLATFORM
++	R_WriteReadyImage( image );
++#endif
+ 	return image;
+ }
+ 
+@@ -1353,6 +1429,7 @@
+ ===============
+ */
+ void	R_InitImages( void ) {
++	R_OpenReadyImages();
+ 	Com_Memset(hashTable, 0, sizeof(hashTable));
+ 	// build brightness translation tables
+ 	R_SetColorMappings();
+@@ -1591,8 +1668,8 @@
+ 		// parse the shader name
+ 		token = CommaParse( &text_p );
+ 
+-		if ( skin->numSurfaces >= MD3_MAX_SURFACES ) {
+-			ri.Printf( PRINT_WARNING, "WARNING: Ignoring surfaces in '%s', the max is %d surfaces!\n", name, MD3_MAX_SURFACES );
++		if ( skin->numSurfaces >= MAX_SKIN_SURFACES ) {
++			ri.Printf( PRINT_WARNING, "WARNING: Ignoring surfaces in '%s', the max is %d surfaces!\n", name, MAX_SKIN_SURFACES );
+ 			break;
+ 		}
+ 
+diff -Nur orig/efcode/renderergl1/tr_init.c cut/efcode/renderergl1/tr_init.c
+--- orig/efcode/renderergl1/tr_init.c
++++ cut/efcode/renderergl1/tr_init.c
+@@ -1190,7 +1190,7 @@
+ 	Com_Memset( &tess, 0, sizeof( tess ) );
+ 
+ #ifdef ELITEFORCE
+-	if(sizeof(glconfig_t) != 5196)
++	if(sizeof(glconfig_t) != 5192)
+ 	{
+ 		ri.Error( ERR_FATAL, "Mod ABI incompatible: sizeof(glconfig_t) == %u != 5196", (unsigned int) sizeof(glconfig_t));
+ 	}
+diff -Nur orig/efcode/renderergl1/tr_local.h cut/efcode/renderergl1/tr_local.h
+--- orig/efcode/renderergl1/tr_local.h
++++ cut/efcode/renderergl1/tr_local.h
+@@ -31,6 +31,13 @@
+ #include "../renderercommon/tr_common.h"
+ #include "../renderercommon/iqm.h"
+ #include "../renderercommon/qgl.h"
++#define GLE(ret, name, ...) extern name##proc * qgl##name;
++QGL_1_1_PROCS;
++QGL_1_1_FIXED_FUNCTION_PROCS;
++QGL_DESKTOP_1_1_PROCS;
++QGL_DESKTOP_1_1_FIXED_FUNCTION_PROCS;
++QGL_3_0_PROCS;
++#undef GLE
+ 
+ #define GL_INDEX_TYPE		GL_UNSIGNED_INT
+ typedef unsigned int glIndex_t;
+@@ -418,10 +425,12 @@
+ 	shader_t	*shader;
+ } skinSurface_t;
+ 
++// The legs of the scout robot have 54 surfaces: with room for 32 one of them was drawn white.
++#define MAX_SKIN_SURFACES	64
+ typedef struct skin_s {
+ 	char		name[MAX_QPATH];		// game path, including extension
+ 	int			numSurfaces;
+-	skinSurface_t	*surfaces[MD3_MAX_SURFACES];
++	skinSurface_t	*surfaces[MAX_SKIN_SURFACES];
+ } skin_t;
+ 
+ 
+@@ -539,7 +548,11 @@
+ 
+ 
+ 
+-#define	VERTEXSIZE	8
++typedef struct {
++	short			xyz[3];
++	unsigned short	st[2], lightmap[2];
++} facePoint_t;
++
+ typedef struct {
+ 	surfaceType_t	surfaceType;
+ 	cplane_t	plane;
+@@ -548,13 +561,27 @@
+ 	int			dlightBits;
+ 
+ 	// triangle definitions (no normals at points)
+-	int			numPoints;
+-	int			numIndices;
+-	int			ofsIndices;
+-	float		points[1][VERTEXSIZE];	// variable sized
+-										// there is a variable length list of indices here also
++	unsigned short	numPoints;
++	unsigned short	numIndices;
++	// The points are short: a place on a grid of 1/16 unit that is the same for all faces, so that neighbours meet,
++	// counted from org; texture and light map coordinates in parts of 65535. After them come the indices, a byte each.
++	short		org[3];
++	byte		coarse;		// the grid is of whole units: a sky of more than 4096 units
++	byte		colors;		// each point has its own, else all have the first
++	float		st[2], stScale;
++	facePoint_t	points[1];	// after the colors, see R_FacePoints()
+ } srfSurfaceFace_t;
+ 
++static ID_INLINE byte *R_FaceColors( const srfSurfaceFace_t *f ) { return (byte *)f->points; }
++static ID_INLINE facePoint_t *R_FacePoints( const srfSurfaceFace_t *f ) { return (facePoint_t *)( (byte *)f->points + ( f->colors ? 4 * f->numPoints : 4 ) ); }
++static ID_INLINE byte *R_FaceIndices( const srfSurfaceFace_t *f ) { return (byte *)( R_FacePoints( f ) + f->numPoints ); }
++static ID_INLINE void R_FacePoint( const srfSurfaceFace_t *f, const facePoint_t *p, vec3_t out ) {
++	const float s = f->coarse ? 1.0f : 1.0f / 16;
++	out[0] = f->org[0] + p->xyz[0] * s;
++	out[1] = f->org[1] + p->xyz[1] * s;
++	out[2] = f->org[2] + p->xyz[2] * s;
++}
++
+ 
+ // misc_models in maps are turned into direct geometry by q3map
+ typedef struct {
+@@ -653,22 +680,20 @@
+ #define	CONTENTS_NODE		-1
+ typedef struct mnode_s {
+ 	// common with leaf and node
+-	int			contents;		// -1 for nodes, to differentiate from leafs
+ 	int			visframe;		// node needs to be traversed if current
+-	vec3_t		mins, maxs;		// for bounding box culling
+-	struct mnode_s	*parent;
+-
+-	// node specific
+-	cplane_t	*plane;
+-	struct mnode_s	*children[2];	
+-
+-	// leaf specific
+-	int			cluster;
+-	int			area;
+-
+-	msurface_t	**firstmarksurface;
+-	int			nummarksurfaces;
++	union {
++		unsigned short	children[2];	// node specific
++		int				firstmarksurface;	// leaf specific
++	} u;
++	short		mins[3], maxs[3];	// for bounding box culling
++	unsigned short	count;		// a node's plane, a leaf's number of surfaces
++	unsigned short	parent;		// 0xffff: none
++	short		cluster;
++	byte		isLeaf;
++	byte		area;
+ } mnode_t;
++#define NODE_PLANE( n )		( tr.world->planes + (n)->count )
++#define NODE_CHILD( n, i )	( tr.world->nodes + (n)->u.children[i] )
+ 
+ typedef struct {
+ 	vec3_t		bounds[2];		// for culling
+@@ -760,7 +785,7 @@
+ #define	MAX_SKINS				1024
+ 
+ 
+-#define	MAX_DRAWSURFS			0x10000
++#define	MAX_DRAWSURFS			0x2000
+ #define	DRAWSURF_MASK			(MAX_DRAWSURFS-1)
+ 
+ /*
+@@ -1193,6 +1218,7 @@
+ 
+ ====================================================================
+ */
++#define color4ub_t gl1_color4ub_t
+ typedef byte color4ub_t[4];
+ 
+ typedef struct stageVars
+@@ -1444,7 +1470,7 @@
+ =============================================================
+ */
+ 
+-#define	MAX_RENDER_COMMANDS	0x40000
++#define	MAX_RENDER_COMMANDS	0x10000
+ 
+ typedef struct {
+ 	byte	cmds[MAX_RENDER_COMMANDS];
+@@ -1583,4 +1609,9 @@
+ 		byte *captureBuffer, byte *encodeBuffer, qboolean motionJpeg );
+ 
+ 
++int R_PoseStore( const char *name, int offset, int frames, int bones );
++mdrFrame_t *R_PoseFrame( mdrHeader_t *h, int n );
++void R_PoseReset( void );
++void R_PosePicture( void );
++
+ #endif //TR_LOCAL_H
+diff -Nur orig/efcode/renderergl1/tr_main.c cut/efcode/renderergl1/tr_main.c
+--- orig/efcode/renderergl1/tr_main.c
++++ cut/efcode/renderergl1/tr_main.c
+@@ -963,7 +963,11 @@
+ 	}
+ 
+ 	// trivially reject portal/mirror
+-	if ( SurfIsOffscreen( drawSurf, clipDest ) ) {
++	// The test puts the surface into tess, and nothing takes it out: the back end drew it as "2D drawing", with no
++	// entity at all in the first picture of a mission (a crash in voy13).
++	const qboolean offscreen = SurfIsOffscreen( drawSurf, clipDest );
++	tess.numVertexes = tess.numIndexes = 0;
++	if ( offscreen ) {
+ 		return qfalse;
+ 	}
+ 
+@@ -1017,9 +1021,9 @@
+ 	}
+ 
+ 	#ifdef ELITEFORCE
+-	radius = ent->e.radius;
++	radius = ent->e.data.sprite.radius;
+ 	#else
+-	radius = ent->e.radius;
++	radius = ent->e.data.sprite.radius;
+ 	#endif
+ 
+ 	for ( i = 1 ; i < tr.world->numfogs ; i++ ) {
+diff -Nur orig/efcode/renderergl1/tr_marks.c cut/efcode/renderergl1/tr_marks.c
+--- orig/efcode/renderergl1/tr_marks.c
++++ cut/efcode/renderergl1/tr_marks.c
+@@ -41,8 +41,8 @@
+ static void R_ChopPolyBehindPlane( int numInPoints, vec3_t inPoints[MAX_VERTS_ON_POLY],
+ 								   int *numOutPoints, vec3_t outPoints[MAX_VERTS_ON_POLY], 
+ 							vec3_t normal, vec_t dist, vec_t epsilon) {
+-	float		dists[MAX_VERTS_ON_POLY+4] = { 0 };
+-	int			sides[MAX_VERTS_ON_POLY+4] = { 0 };
++	float		dists[MAX_VERTS_ON_POLY+4];	// badge: not cleared, the loop sets what is read
++	int			sides[MAX_VERTS_ON_POLY+4];
+ 	int			counts[3];
+ 	float		dot;
+ 	int			i, j;
+@@ -137,26 +137,30 @@
+ 	msurface_t	*surf, **mark;
+ 
+ 	// do the tail recursion in a loop
+-	while ( node->contents == -1 ) {
+-		s = BoxOnPlaneSide( mins, maxs, node->plane );
++	while ( !node->isLeaf ) {
++		s = BoxOnPlaneSide( mins, maxs, NODE_PLANE( node ) );
+ 		if (s == 1) {
+-			node = node->children[0];
++			node = NODE_CHILD( node, 0 );
+ 		} else if (s == 2) {
+-			node = node->children[1];
++			node = NODE_CHILD( node, 1 );
+ 		} else {
+-			R_BoxSurfaces_r(node->children[0], mins, maxs, list, listsize, listlength, dir);
+-			node = node->children[1];
++			R_BoxSurfaces_r(NODE_CHILD( node, 0 ), mins, maxs, list, listsize, listlength, dir);
++			node = NODE_CHILD( node, 1 );
+ 		}
+ 	}
+ 
+ 	// add the individual surfaces
+-	mark = node->firstmarksurface;
+-	c = node->nummarksurfaces;
++	mark = tr.world->marksurfaces + node->u.firstmarksurface;
++	c = node->count;
+ 	while (c--) {
+ 		//
+ 		if (*listlength >= listsize) break;
+ 		//
+ 		surf = *mark;
++		if ( surf->viewCount == tr.viewCount ) {	// badge: seen in another leaf, do not read more of it
++			mark++;
++			continue;
++		}
+ 		// check if the surface has NOIMPACT or NOMARKS set
+ 		if ( ( surf->shader->surfaceFlags & ( SURF_NOIMPACT | SURF_NOMARKS ) )
+ 			|| ( surf->shader->contentFlags & CONTENTS_FOG ) ) {
+@@ -202,6 +206,16 @@
+ 	int pingPong, i;
+ 	markFragment_t	*mf;
+ 
++	// badge: most triangles are nowhere near the mark. The planes keep what lies up to 32 units in front of it and 20
++	// behind it, mins and maxs have 20 and the projection: with 21 more, the result stays the same.
++	for ( i = 0 ; i < 3 ; i++ ) {
++		const float lo = mins[i] - 21.0f, hi = maxs[i] + 21.0f;
++		const float a = clipPoints[0][0][i], b = clipPoints[0][1][i], c = clipPoints[0][2][i];
++		if ( ( a < lo && b < lo && c < lo ) || ( a > hi && b > hi && c > hi ) ) {
++			return;
++		}
++	}
++
+ 	// chop the surface by all the bounding planes of the to be projected polygon
+ 	pingPong = 0;
+ 
+@@ -252,7 +266,7 @@
+ 
+ =================
+ */
+-int R_MarkFragments( int numPoints, const vec3_t *points, const vec3_t projection,
++static int R_MarkFragmentsOf( int numPoints, const vec3_t *points, const vec3_t projection,
+ 				   int maxPoints, vec3_t pointBuffer, int maxFragments, markFragment_t *fragmentBuffer ) {
+ 	int				numsurfaces, numPlanes;
+ 	int				i, j, k, m, n;
+@@ -411,10 +425,13 @@
+ 				continue;
+ 			}
+ 
+-			indexes = (int *)( (byte *)surf + surf->ofsIndices );
++			const byte *faceIndexes = R_FaceIndices( surf );
++			const facePoint_t *facePoints = R_FacePoints( surf );
+ 			for ( k = 0 ; k < surf->numIndices ; k += 3 ) {
+ 				for ( j = 0 ; j < 3 ; j++ ) {
+-					v = surf->points[0] + VERTEXSIZE * indexes[k+j];;
++					vec3_t at;
++					v = at;
++					R_FacePoint( surf, facePoints + faceIndexes[k+j], at );
+ 					VectorMA( v, MARKER_OFFSET, surf->plane.normal, clipPoints[0][j] );
+ 				}
+ 
+@@ -456,3 +473,63 @@
+ 	return returnedFragments;
+ }
+ 
++/*
++=================
++R_MarkFragments
++
++badge: every figure's shadow is a mark that is made again for each picture. While a figure stands still, that is the same mark:
++the last ones are kept. The world does not change during a mission.
++=================
++*/
++#define KEPT_MARKS		16
++#define KEPT_POINTS		24
++#define KEPT_FRAGMENTS	8
++static struct {
++	float			key[5][3];	// four corners and the projection
++	int				numFragments, used;
++	markFragment_t	fragments[KEPT_FRAGMENTS];
++	vec3_t			points[KEPT_POINTS];
++} keptMarks[KEPT_MARKS];
++static int	marksAsked;
++
++void R_ForgetMarks( void ) {
++	Com_Memset( keptMarks, 0, sizeof( keptMarks ) );
++}
++
++int R_MarkFragments( int numPoints, const vec3_t *points, const vec3_t projection,
++				   int maxPoints, vec3_t pointBuffer, int maxFragments, markFragment_t *fragmentBuffer ) {
++	float	key[5][3];
++	int		i, n, last, oldest = 0;
++
++	if ( numPoints != 4 || maxPoints < KEPT_POINTS || maxFragments < KEPT_FRAGMENTS ) {
++		return R_MarkFragmentsOf( numPoints, points, projection, maxPoints, pointBuffer, maxFragments, fragmentBuffer );
++	}
++	Com_Memcpy( key, points, 4 * sizeof( vec3_t ) );
++	VectorCopy( projection, key[4] );
++	marksAsked++;
++	for ( i = 0 ; i < KEPT_MARKS ; i++ ) {
++		if ( keptMarks[i].used && keptMarks[i].key[0][0] == key[0][0] && !memcmp( keptMarks[i].key, key, sizeof( key ) ) ) {
++			keptMarks[i].used = marksAsked;
++			n = keptMarks[i].numFragments;
++			if ( n > 0 ) {
++				last = keptMarks[i].fragments[n-1].firstPoint + keptMarks[i].fragments[n-1].numPoints;
++				Com_Memcpy( fragmentBuffer, keptMarks[i].fragments, n * sizeof( markFragment_t ) );
++				Com_Memcpy( pointBuffer, keptMarks[i].points, last * sizeof( vec3_t ) );
++			}
++			return n;
++		}
++		if ( keptMarks[i].used < keptMarks[oldest].used ) {
++			oldest = i;
++		}
++	}
++	n = R_MarkFragmentsOf( numPoints, points, projection, maxPoints, pointBuffer, maxFragments, fragmentBuffer );
++	last = n > 0 ? fragmentBuffer[n-1].firstPoint + fragmentBuffer[n-1].numPoints : 0;
++	if ( n <= KEPT_FRAGMENTS && last <= KEPT_POINTS ) {
++		Com_Memcpy( keptMarks[oldest].key, key, sizeof( key ) );
++		keptMarks[oldest].used = marksAsked;
++		keptMarks[oldest].numFragments = n;
++		Com_Memcpy( keptMarks[oldest].fragments, fragmentBuffer, n * sizeof( markFragment_t ) );
++		Com_Memcpy( keptMarks[oldest].points, pointBuffer, last * sizeof( vec3_t ) );
++	}
++	return n;
++}
+diff -Nur orig/efcode/renderergl1/tr_mesh.c cut/efcode/renderergl1/tr_mesh.c
+--- orig/efcode/renderergl1/tr_mesh.c
++++ cut/efcode/renderergl1/tr_mesh.c
+@@ -188,7 +188,7 @@
+ 			mdr = (mdrHeader_t *) tr.currentModel->modelData;
+ 			frameSize = (size_t) (&((mdrFrame_t *)0)->bones[mdr->numBones]);
+ 			
+-			mdrframe = (mdrFrame_t *) ((byte *) mdr + mdr->ofsFrames + frameSize * ent->e.frame);
++			mdrframe = R_PoseFrame( mdr, ent->e.frame );
+ 			
+ 			radius = RadiusFromBounds(mdrframe->bounds[0], mdrframe->bounds[1]);
+ 		}
+@@ -226,7 +226,8 @@
+ 		}
+ 	}
+ 
+-	lod += r_lodbias->integer;
++	if ( tr.currentModel->type != MOD_MDR )	// tr_model.c left the finer ones out
++		lod += r_lodbias->integer;
+ 	
+ 	if ( lod >= tr.currentModel->numLods )
+ 		lod = tr.currentModel->numLods - 1;
+diff -Nur orig/efcode/renderergl1/tr_model.c cut/efcode/renderergl1/tr_model.c
+--- orig/efcode/renderergl1/tr_model.c
++++ cut/efcode/renderergl1/tr_model.c
+@@ -26,7 +26,7 @@
+ #define	LL(x) x=LittleLong(x)
+ 
+ static qboolean R_LoadMD3(model_t *mod, int lod, void *buffer, const char *name );
+-static qboolean R_LoadMDR(model_t *mod, void *buffer, int filesize, const char *name );
++static qboolean R_LoadMDR(model_t *mod, void *buffer, byte *file, int filesize, const char *name );
+ 
+ /*
+ ====================
+@@ -61,6 +61,12 @@
+ 
+ 	for (lod = MD3_MAX_LODS - 1 ; lod >= 0 ; lod--)
+ 	{
++		// Never drawn: the level is at least r_lodbias.
++		if ( numLoaded && lod < r_lodbias->integer ) {
++			lod++;
++			break;
++		}
++
+ 		if(lod)
+ 			Com_sprintf(namebuf, sizeof(namebuf), "%s_%d.%s", filename, lod, fext);
+ 		else
+@@ -123,18 +129,26 @@
+ 	qboolean loaded = qfalse;
+ 	int filesize;
+ 
+-	filesize = ri.FS_ReadFile(name, (void **) &buf.v);
+-	if(!buf.u)
++	// Not the file as a whole, up to 2.8 MB: most of it is poses, that tr_pose.c reads a page at a time.
++	mdrHeader_t head;
++	fileHandle_t f;
++	filesize = ri.FS_FOpenFileRead( name, &f, qtrue );
++	if ( !f )
+ 	{
+ 		mod->type = MOD_BAD;
+ 		return 0;
+ 	}
+-	
+-	ident = LittleLong(*(unsigned *)buf.u);
+-	if(ident == MDR_IDENT)
+-		loaded = R_LoadMDR(mod, buf.u, filesize, name);
+-
+-	ri.FS_FreeFile (buf.v);
++	buf.v = ri.FS_ReadPart( f, sizeof( head ) );
++	head = *(mdrHeader_t *)buf.v;
++	ri.FS_FreeFile( buf.v );
++	ident = LittleLong( head.ident );
++	if ( ident == MDR_IDENT && head.ofsLODs >= (int)sizeof( head ) && head.ofsTags >= head.ofsLODs && head.ofsEnd >= head.ofsTags && head.ofsEnd <= filesize ) {
++		ri.FS_Seek( f, head.ofsLODs, FS_SEEK_SET );
++		buf.v = ri.FS_ReadPart( f, head.ofsEnd - head.ofsLODs );
++		loaded = R_LoadMDR( mod, &head, (byte *)buf.v - head.ofsLODs, filesize, name );
++		ri.FS_FreeFile( buf.v );
++	}
++	ri.FS_FCloseFile( f );
+ 	
+ 	if(!loaded)
+ 	{
+@@ -531,7 +545,7 @@
+ R_LoadMDR
+ =================
+ */
+-static qboolean R_LoadMDR( model_t *mod, void *buffer, int filesize, const char *mod_name ) 
++static qboolean R_LoadMDR( model_t *mod, void *buffer, byte *file, int filesize, const char *mod_name ) 
+ {
+ 	int					i, j, k, l;
+ 	mdrHeader_t			*pinmodel, *mdr;
+@@ -542,7 +556,7 @@
+ 	mdrVertex_t			*v, *curv;
+ 	mdrWeight_t			*weight, *curweight;
+ 	mdrTag_t			*tag, *curtag;
+-	int					size;
++	int					size, skip;
+ 	shader_t			*sh;
+ 
+ 	pinmodel = (mdrHeader_t *)buffer;
+@@ -568,21 +582,13 @@
+ 	LL(pinmodel->numBones);
+ 	LL(pinmodel->ofsFrames);
+ 
+-	// This is a model that uses some type of compressed Bones. We don't want to uncompress every bone for each rendered frame
+-	// over and over again, we'll uncompress it in this function already, so we must adjust the size of the target mdr.
+-	if(pinmodel->ofsFrames < 0)
+-	{
+-		// mdrFrame_t is larger than mdrCompFrame_t:
+-		size += pinmodel->numFrames * sizeof(frame->name);
+-		// now add enough space for the uncompressed bones.
+-		size += pinmodel->numFrames * pinmodel->numBones * ((sizeof(mdrBone_t) - sizeof(mdrCompBone_t)));
+-	}
+-	
+-	// simple bounds check
+-	if(pinmodel->numBones < 0 ||
+-		sizeof(*mdr) + pinmodel->numFrames * (sizeof(*frame) + (pinmodel->numBones - 1) * sizeof(*frame->bones)) > size)
+-	{
+-		ri.Printf(PRINT_WARNING, "R_LoadMDR: %s has broken structure.\n", mod_name);
++	// tr_pose.c has the poses. No LOD that is finer than r_lodbias.
++	size -= abs( pinmodel->ofsFrames ) - sizeof( *pinmodel );
++	skip = Com_Clamp( 0, LittleLong( pinmodel->numLODs ) - 1, r_lodbias->integer );
++	for ( i = 0, curlod = (mdrLOD_t *)( file + LittleLong( pinmodel->ofsLODs ) ); i < skip; i++ ) curlod = (mdrLOD_t *)( (byte *)curlod + LittleLong( curlod->ofsEnd ) );
++	size = LittleLong( pinmodel->ofsEnd ) - ( (byte *)curlod - file ) + sizeof( *pinmodel ) + 64;
++	if ( pinmodel->ofsFrames >= 0 ) {
++		ri.Printf( PRINT_WARNING, "R_LoadMDR: %s has poses that are not packed\n", mod_name );
+ 		return qfalse;
+ 	}
+ 
+@@ -596,7 +602,7 @@
+ 	Q_strncpyz(mdr->name, pinmodel->name, sizeof(mdr->name));
+ 	mdr->numFrames = pinmodel->numFrames;
+ 	mdr->numBones = pinmodel->numBones;
+-	mdr->numLODs = LittleLong(pinmodel->numLODs);
++	mdr->numLODs = LittleLong(pinmodel->numLODs) - skip;
+ 	mdr->numTags = LittleLong(pinmodel->numTags);
+ 	// We don't care about the other offset values, we'll generate them ourselves while loading.
+ 
+@@ -608,87 +614,10 @@
+ 		return qfalse;
+ 	}
+ 
+-	/* The first frame will be put into the first free space after the header */
+-	frame = (mdrFrame_t *)(mdr + 1);
+-	mdr->ofsFrames = (int)((byte *) frame - (byte *) mdr);
+-		
+-	if (pinmodel->ofsFrames < 0)
+-	{
+-		mdrCompFrame_t *cframe;
+-				
+-		// compressed model...				
+-		cframe = (mdrCompFrame_t *)((byte *) pinmodel - pinmodel->ofsFrames);
+-		
+-		for(i = 0; i < mdr->numFrames; i++)
+-		{
+-			for(j = 0; j < 3; j++)
+-			{
+-				frame->bounds[0][j] = LittleFloat(cframe->bounds[0][j]);
+-				frame->bounds[1][j] = LittleFloat(cframe->bounds[1][j]);
+-				frame->localOrigin[j] = LittleFloat(cframe->localOrigin[j]);
+-			}
++	mdr->ofsFrames = -1 - R_PoseStore( mod_name, -pinmodel->ofsFrames, mdr->numFrames, mdr->numBones );
++	lod = (mdrLOD_t *)( mdr + 1 );
++	mdr->ofsLODs = (int)( (byte *)lod - (byte *)mdr );
+ 
+-			frame->radius = LittleFloat(cframe->radius);
+-			frame->name[0] = '\0';	// No name supplied in the compressed version.
+-			
+-			for(j = 0; j < mdr->numBones; j++)
+-			{
+-				for(k = 0; k < (sizeof(cframe->bones[j].Comp) / 2); k++)
+-				{
+-					// Do swapping for the uncompressing functions. They seem to use shorts
+-					// values only, so I assume this will work. Never tested it on other
+-					// platforms, though.
+-					
+-					((unsigned short *)(cframe->bones[j].Comp))[k] =
+-						LittleShort( ((unsigned short *)(cframe->bones[j].Comp))[k] );
+-				}
+-				
+-				/* Now do the actual uncompressing */
+-				MC_UnCompress(frame->bones[j].matrix, cframe->bones[j].Comp);
+-			}
+-			
+-			// Next Frame...
+-			cframe = (mdrCompFrame_t *) &cframe->bones[j];
+-			frame = (mdrFrame_t *) &frame->bones[j];
+-		}
+-	}
+-	else
+-	{
+-		mdrFrame_t *curframe;
+-		
+-		// uncompressed model...
+-		//
+-    
+-		curframe = (mdrFrame_t *)((byte *) pinmodel + pinmodel->ofsFrames);
+-		
+-		// swap all the frames
+-		for ( i = 0 ; i < mdr->numFrames ; i++) 
+-		{
+-			for(j = 0; j < 3; j++)
+-			{
+-				frame->bounds[0][j] = LittleFloat(curframe->bounds[0][j]);
+-				frame->bounds[1][j] = LittleFloat(curframe->bounds[1][j]);
+-				frame->localOrigin[j] = LittleFloat(curframe->localOrigin[j]);
+-			}
+-			
+-			frame->radius = LittleFloat(curframe->radius);
+-			Q_strncpyz(frame->name, curframe->name, sizeof(frame->name));
+-			
+-			for (j = 0; j < (int) (mdr->numBones * sizeof(mdrBone_t) / 4); j++) 
+-			{
+-				((float *)frame->bones)[j] = LittleFloat( ((float *)curframe->bones)[j] );
+-			}
+-			
+-			curframe = (mdrFrame_t *) &curframe->bones[mdr->numBones];
+-			frame = (mdrFrame_t *) &frame->bones[mdr->numBones];
+-		}
+-	}
+-	
+-	// frame should now point to the first free address after all frames.
+-	lod = (mdrLOD_t *) frame;
+-	mdr->ofsLODs = (int) ((byte *) lod - (byte *)mdr);
+-	
+-	curlod = (mdrLOD_t *)((byte *) pinmodel + LittleLong(pinmodel->ofsLODs));
+ 		
+ 	// swap all the LOD's
+ 	for ( l = 0 ; l < mdr->numLODs ; l++)
+@@ -840,7 +769,7 @@
+ 	// lod points to the first tag now, so update the offset too.
+ 	tag = (mdrTag_t *) lod;
+ 	mdr->ofsTags = (int)((byte *) tag - (byte *) mdr);
+-	curtag = (mdrTag_t *) ((byte *)pinmodel + LittleLong(pinmodel->ofsTags));
++	curtag = (mdrTag_t *) (file + LittleLong(pinmodel->ofsTags));
+ 
+ 	// simple bounds check
+ 	if(mdr->numTags < 0 || (byte *) (tag + mdr->numTags) > (byte *) mdr + size)
+@@ -898,6 +827,7 @@
+ void R_ModelInit( void ) {
+ 	model_t		*mod;
+ 
++	R_PoseReset();
+ 	// leave a space for NULL model
+ 	tr.numModels = 0;
+ 
+@@ -989,7 +919,7 @@
+ 			// uncompressed model...
+ 			//
+ 			frameSize = (intptr_t)( &((mdrFrame_t *)0)->bones[ mod->numBones ] );
+-			frame = (mdrFrame_t *)((byte *)mod + mod->ofsFrames + framenum * frameSize );
++			frame = R_PoseFrame( mod, framenum );
+ 
+ 			for (j = 0; j < 3; j++)
+ 			{
+@@ -1096,7 +1026,7 @@
+ 		mdrFrame_t	*frame;
+ 
+ 		header = (mdrHeader_t *)model->modelData;
+-		frame = (mdrFrame_t *) ((byte *)header + header->ofsFrames);
++		frame = R_PoseFrame( header, 0 );
+ 
+ 		VectorCopy( frame->bounds[0], mins );
+ 		VectorCopy( frame->bounds[1], maxs );
+diff -Nur orig/efcode/renderergl1/tr_pose.c cut/efcode/renderergl1/tr_pose.c
+--- orig/efcode/renderergl1/tr_pose.c
++++ cut/efcode/renderergl1/tr_pose.c
+@@ -0,0 +1,103 @@
++// The poses of the skeletal models (.mdr) stay in their file; the memory holds the pages of 8 KB
++// that were used last (../qcommon/ef_card.c).
++#include "tr_local.h"
++#include "../qcommon/ef_card.h"
++#include <stdlib.h>
++#define PAGE 8192
++#define MAX_STORES 256
++typedef struct { int card, size, frames, bones; short *where; } store_t;
++static store_t stores[MAX_STORES];
++static int numStores;
++static byte *pages;
++static struct { short store, page; unsigned used; } *slot;
++static int numSlots;
++static unsigned clock_;
++int pose_reads, pose_asks, pose_reads_picture, pose_most, pose_pictures_with_reads, pose_pictures;
++static int ringStore[4] = { -1, -1, -1, -1 };	// the last poses, unpacked
++void R_PoseReset( void ) {
++	int i;
++	for ( i = 0; i < numStores; i++ ) Card_Close( stores[i].card );
++	numStores = 0;
++	pages = NULL;	// the hunk was cleared
++	for ( i = 0; i < 4; i++ ) ringStore[i] = -1;	// or the next map gets poses of this one
++	pose_reads = pose_asks = pose_most = pose_reads_picture = pose_pictures = pose_pictures_with_reads = 0;
++}
++void R_PosePicture( void ) {
++	if ( pose_reads_picture > pose_most ) pose_most = pose_reads_picture;
++	if ( pose_reads_picture ) pose_pictures_with_reads++;
++	pose_pictures++;
++	pose_reads_picture = 0;
++}
++int R_PoseStore( const char *name, int offset, int frames, int bones ) {
++	store_t *s;
++	int i, n;
++	if ( numStores == MAX_STORES ) ri.Error( ERR_DROP, "R_PoseStore: too many" );
++	s = &stores[numStores];
++	s->frames = frames, s->bones = bones;
++	s->size = frames * ( 40 + 24 * bones );
++	s->card = Card_FromPak( name, offset, s->size );
++#ifndef ESP_PLATFORM
++	if ( s->card < 0 ) {	// the owner's own pak, with all of it packed
++		byte *file;
++		if ( ri.FS_ReadFile( name, (void **)&file ) >= offset + s->size ) s->card = Card_Keep( name, file + offset, s->size );
++		if ( file ) ri.FS_FreeFile( file );
++	}
++#endif
++	if ( s->card < 0 ) ri.Error( ERR_DROP, "The poses of %s are not on the card as they should be", name );
++	n = ( s->size + PAGE - 1 ) / PAGE;
++	s->where = ri.Hunk_Alloc( n * sizeof( short ), h_low );
++	for ( i = 0; i < n; i++ ) s->where[i] = -1;
++	if ( !pages ) {
++		const char *e = getenv( "POSE_KB" );
++		numSlots = ( e ? atoi( e ) : 512 ) * 1024 / PAGE;
++		pages = ri.Hunk_Alloc( numSlots * PAGE, h_low );
++		slot = ri.Hunk_Alloc( numSlots * sizeof( *slot ), h_low );
++		for ( i = 0; i < numSlots; i++ ) slot[i].store = -1;
++	}
++	return numStores++;
++}
++static byte *Page( int store, int page ) {
++	store_t *s = &stores[store];
++	int i, best = 0;
++	if ( s->where[page] < 0 ) {
++		for ( i = 0; i < numSlots; i++ ) {
++			if ( slot[i].store < 0 ) { best = i; break; }
++			if ( slot[i].used < slot[best].used ) best = i;
++		}
++		if ( slot[best].store >= 0 ) stores[slot[best].store].where[slot[best].page] = -1;
++		slot[best].store = store, slot[best].page = page;
++		s->where[page] = best;
++		Card_Read( s->card, page * PAGE, pages + best * PAGE, PAGE );
++		pose_reads++, pose_reads_picture++;
++	}
++	slot[s->where[page]].used = ++clock_;
++	return pages + s->where[page] * PAGE;
++}
++mdrFrame_t *R_PoseFrame( mdrHeader_t *h, int n ) {
++	static byte ring[4][sizeof( mdrFrame_t ) + 128 * sizeof( mdrBone_t )];
++	static int ringFrame[4], at;
++	static byte raw[40 + 24 * 128];
++	const int id = -h->ofsFrames - 1;
++	store_t *s = &stores[id];
++	const int fs = 40 + 24 * s->bones;
++	mdrCompFrame_t *c = (mdrCompFrame_t *)raw;
++	mdrFrame_t *f;
++	int i, done;
++	if ( n < 0 ) n = 0;
++	if ( n >= s->frames ) n = s->frames - 1;
++	pose_asks++;
++	for ( i = 0; i < 4; i++ ) if ( ringStore[i] == id && ringFrame[i] == n && pages ) return (mdrFrame_t *)ring[i];
++	at = ( at + 1 ) & 3;
++	f = (mdrFrame_t *)ring[at];
++	ringStore[at] = id, ringFrame[at] = n;
++	for ( done = 0; done < fs; ) {
++		const int o = n * fs + done, in = o % PAGE, left = PAGE - in, k = fs - done < left ? fs - done : left;
++		memcpy( raw + done, Page( id, o / PAGE ) + in, k );
++		done += k;
++	}
++	memcpy( f->bounds, c->bounds, 24 );
++	VectorCopy( c->localOrigin, f->localOrigin );
++	f->radius = c->radius;
++	for ( i = 0; i < s->bones; i++ ) MC_UnCompress( f->bones[i].matrix, c->bones[i].Comp );
++	return f;
++}
+diff -Nur orig/efcode/renderergl1/tr_scene.c cut/efcode/renderergl1/tr_scene.c
+--- orig/efcode/renderergl1/tr_scene.c
++++ cut/efcode/renderergl1/tr_scene.c
+@@ -402,6 +402,10 @@
+ 	VectorCopy( fd->vieworg, parms.pvsOrigin );
+ 
+ 	R_RenderView( &parms );
++	if ( !( tr.refdef.rdflags & RDF_NOWORLDMODEL ) ) {
++		extern int ef_world_views;	// for the test run: this picture shows the mission
++		ef_world_views++;
++	}
+ 
+ 	// the next scene rendered in this frame will tack on after this one
+ 	r_firstSceneDrawSurf = tr.refdef.numDrawSurfs;
+diff -Nur orig/efcode/renderergl1/tr_shade.c cut/efcode/renderergl1/tr_shade.c
+--- orig/efcode/renderergl1/tr_shade.c
++++ cut/efcode/renderergl1/tr_shade.c
+@@ -187,7 +187,7 @@
+ 	}
+ 
+ 	if ( primitives == 1 ) {
+-		R_DrawStripElements( numIndexes,  indexes, qglArrayElement );
++		;
+ 		return;
+ 	}
+ 	
+diff -Nur orig/efcode/renderergl1/tr_shade_calc.c cut/efcode/renderergl1/tr_shade_calc.c
+--- orig/efcode/renderergl1/tr_shade_calc.c
++++ cut/efcode/renderergl1/tr_shade_calc.c
+@@ -1186,19 +1186,19 @@
+ 			*(int *)&colors[i*4] = ambientLightInt;
+ 			continue;
+ 		} 
+-		j = ri.ftol(ambientLight[0] + incoming * directedLight[0]);
++		j = (int)lrintf(ambientLight[0] + incoming * directedLight[0]);
+ 		if ( j > 255 ) {
+ 			j = 255;
+ 		}
+ 		colors[i*4+0] = j;
+ 
+-		j = ri.ftol(ambientLight[1] + incoming * directedLight[1]);
++		j = (int)lrintf(ambientLight[1] + incoming * directedLight[1]);
+ 		if ( j > 255 ) {
+ 			j = 255;
+ 		}
+ 		colors[i*4+1] = j;
+ 
+-		j = ri.ftol(ambientLight[2] + incoming * directedLight[2]);
++		j = (int)lrintf(ambientLight[2] + incoming * directedLight[2]);
+ 		if ( j > 255 ) {
+ 			j = 255;
+ 		}
+diff -Nur orig/efcode/renderergl1/tr_shader.c cut/efcode/renderergl1/tr_shader.c
+--- orig/efcode/renderergl1/tr_shader.c
++++ cut/efcode/renderergl1/tr_shader.c
+@@ -35,7 +35,18 @@
+ static	shader_t*		hashTable[FILE_HASH_SIZE];
+ 
+ #define MAX_SHADERTEXT_HASH		2048
+-static char **shaderTextHashTable[MAX_SHADERTEXT_HASH];
++// The texts of all shaders lie in one file on the card; the memory has where each is, and the one in hand.
++
++#include "../qcommon/ef_card.h"
++static int	shaderTextCard = -1;
++static struct { unsigned int name; int at; unsigned short size; } *shaderTexts;
++static int	numShaderTexts;
++static char	shaderTextNow[8192];
++static unsigned int TextNameHash( const char *s ) {
++	unsigned int h = 2166136261u;
++	for ( ; *s ; s++ ) h = ( h ^ (unsigned char)tolower( *s ) ) * 16777619u;
++	return h;
++}
+ 
+ /*
+ ================
+@@ -2397,47 +2408,21 @@
+ =====================
+ */
+ static char *FindShaderInShaderText( const char *shadername ) {
+-
+ 	char *token, *p;
++	int i;
++	const unsigned int name = TextNameHash( shadername );
+ 
+-	int i, hash;
+-
+-	hash = generateHashValue(shadername, MAX_SHADERTEXT_HASH);
+-
+-	if(shaderTextHashTable[hash])
+-	{
+-		for (i = 0; shaderTextHashTable[hash][i]; i++)
+-		{
+-			p = shaderTextHashTable[hash][i];
+-			token = COM_ParseExt(&p, qtrue);
+-		
+-			if(!Q_stricmp(token, shadername))
+-				return p;
+-		}
+-	}
+-
+-	p = s_shaderText;
+-
+-	if ( !p ) {
+-		return NULL;
+-	}
+-
+-	// look for label
+-	while ( 1 ) {
++	for ( i = 0 ; i < numShaderTexts ; i++ ) {
++		if ( shaderTexts[i].name != name ) continue;
++		if ( shaderTexts[i].size >= sizeof( shaderTextNow ) ) {
++			ri.Error( ERR_DROP, "Shader %s has %i characters", shadername, shaderTexts[i].size );
++		}
++		Card_Read( shaderTextCard, shaderTexts[i].at, shaderTextNow, shaderTexts[i].size );
++		shaderTextNow[shaderTexts[i].size] = 0;
++		p = shaderTextNow;
+ 		token = COM_ParseExt( &p, qtrue );
+-		if ( token[0] == 0 ) {
+-			break;
+-		}
+-
+-		if ( !Q_stricmp( token, shadername ) ) {
+-			return p;
+-		}
+-		else {
+-			// skip the definition
+-			SkipBracedSection( &p, 0 );
+-		}
++		if ( !Q_stricmp( token, shadername ) ) return p;
+ 	}
+-
+ 	return NULL;
+ }
+ 
+@@ -2983,8 +2968,8 @@
+ 	char *p;
+ 	int numShaderFiles;
+ 	int i;
+-	char *oldp, *token, *hashMem, *textEnd;
+-	int shaderTextHashTableSizes[MAX_SHADERTEXT_HASH], hash, size;
++	char *oldp, *token, *textEnd;
++	int size;
+ 	char shaderName[MAX_QPATH];
+ 	int shaderLine;
+ 
+@@ -3058,7 +3043,7 @@
+ 	}
+ 
+ 	// build single large buffer
+-	s_shaderText = ri.Hunk_Alloc( sum + numShaderFiles*2, h_low );
++	s_shaderText = ef_uncounted_malloc( sum + numShaderFiles*2 );
+ 	s_shaderText[ 0 ] = '\0';
+ 	textEnd = s_shaderText;
+  
+@@ -3079,7 +3064,6 @@
+ 	// free up memory
+ 	ri.FS_FreeFileList( shaderFiles );
+ 
+-	Com_Memset(shaderTextHashTableSizes, 0, sizeof(shaderTextHashTableSizes));
+ 	size = 0;
+ 
+ 	p = s_shaderText;
+@@ -3090,38 +3074,34 @@
+ 			break;
+ 		}
+ 
+-		hash = generateHashValue(token, MAX_SHADERTEXT_HASH);
+-		shaderTextHashTableSizes[hash]++;
+ 		size++;
+ 		SkipBracedSection(&p, 0);
+ 	}
+ 
+-	size += MAX_SHADERTEXT_HASH;
+-
+-	hashMem = ri.Hunk_Alloc( size * sizeof(char *), h_low );
+-
+-	for (i = 0; i < MAX_SHADERTEXT_HASH; i++) {
+-		shaderTextHashTable[i] = (char **) hashMem;
+-		hashMem = ((char *) hashMem) + ((shaderTextHashTableSizes[i] + 1) * sizeof(char *));
+-	}
+-
+-	Com_Memset(shaderTextHashTableSizes, 0, sizeof(shaderTextHashTableSizes));
+-
++	shaderTexts = ri.Hunk_Alloc( size * sizeof( *shaderTexts ), h_low );
++	numShaderTexts = 0;
+ 	p = s_shaderText;
+ 	// look for shader names
+ 	while ( 1 ) {
+-		oldp = p;
+ 		token = COM_ParseExt( &p, qtrue );
+ 		if ( token[0] == 0 ) {
+ 			break;
+ 		}
+-
+-		hash = generateHashValue(token, MAX_SHADERTEXT_HASH);
+-		shaderTextHashTable[hash][shaderTextHashTableSizes[hash]++] = oldp;
+-
++		oldp = p - strlen( token );
++		if ( oldp > s_shaderText && oldp[-1] == '"' ) oldp--;
++		if ( p[-1] == '"' ) oldp--;
++		shaderTexts[numShaderTexts].name = TextNameHash( token );
++		shaderTexts[numShaderTexts].at = oldp - s_shaderText;
+ 		SkipBracedSection(&p, 0);
++		shaderTexts[numShaderTexts].size = p - oldp;
++		numShaderTexts++;
+ 	}
+-
++	// "to the card"
++	Card_Close( shaderTextCard );
++	shaderTextCard = Card_Keep( "shaders.txt", s_shaderText, strlen( s_shaderText ) );
++	if ( shaderTextCard < 0 ) ri.Error( ERR_FATAL, "Cannot write the texts of the shaders to the card" );
++	ef_uncounted_free( s_shaderText );
++	s_shaderText = NULL;
+ 	return;
+ 
+ }
+diff -Nur orig/efcode/renderergl1/tr_shadows.c cut/efcode/renderergl1/tr_shadows.c
+--- orig/efcode/renderergl1/tr_shadows.c
++++ cut/efcode/renderergl1/tr_shadows.c
+@@ -39,7 +39,7 @@
+ 	int		facing;
+ } edgeDef_t;
+ 
+-#define	MAX_EDGE_DEFS	32
++#define	MAX_EDGE_DEFS	1 // softgl has no stencil shadows
+ 
+ static	edgeDef_t	edgeDefs[SHADER_MAX_VERTEXES][MAX_EDGE_DEFS];
+ static	int			numEdgeDefs[SHADER_MAX_VERTEXES];
+diff -Nur orig/efcode/renderergl1/tr_surface.c cut/efcode/renderergl1/tr_surface.c
+--- orig/efcode/renderergl1/tr_surface.c
++++ cut/efcode/renderergl1/tr_surface.c
+@@ -160,11 +160,11 @@
+ 
+ 	// calculate the xyz locations for the four corners
+ 	#ifdef ELITEFORCE
+-	radius = backEnd.currentEntity->e.radius;
+-	rotation = backEnd.currentEntity->e.rotation;
++	radius = backEnd.currentEntity->e.data.sprite.radius;
++	rotation = backEnd.currentEntity->e.data.sprite.rotation;
+ 	#else
+-	radius = backEnd.currentEntity->e.radius;
+-	rotation = backEnd.currentEntity->e.rotation;
++	radius = backEnd.currentEntity->e.data.sprite.radius;
++	rotation = backEnd.currentEntity->e.data.sprite.rotation;
+ 	#endif
+ 
+ 	if ( rotation == 0 ) {
+@@ -573,8 +573,8 @@
+ 	float		rotation;
+ 
+ 	// calculate the xyz locations for the four corners
+-	radius = backEnd.currentEntity->e.radius;
+-	rotation = backEnd.currentEntity->e.rotation;
++	radius = backEnd.currentEntity->e.data.sprite.radius;
++	rotation = backEnd.currentEntity->e.data.sprite.rotation;
+ 
+ 	if (rotation == 0)
+ 	{
+@@ -1320,6 +1320,13 @@
+ }
+ #endif
+ 
++// The angles of a normal have 8 bits: every fourth entry of tr.sinTable, in internal RAM.
++#ifdef ESP_PLATFORM
++#include "esp_attr.h"
++static DRAM_ATTR float sin256[256];
++#else
++static float sin256[256];
++#endif
+ static void LerpMeshVertexes_scalar(md3Surface_t *surf, float backlerp)
+ {
+ 	short	*oldXyz, *newXyz, *oldNormals, *newNormals;
+@@ -1330,6 +1337,10 @@
+ 	unsigned lat, lng;
+ 	int		numVerts;
+ 
++	if ( sin256[64] == 0.f ) {
++		for ( vertNum = 0 ; vertNum < 256 ; vertNum++ ) sin256[vertNum] = tr.sinTable[vertNum * ( FUNCTABLE_SIZE / 256 )];
++	}
++
+ 	outXyz = tess.xyz[tess.numVertexes];
+ 	outNormal = tess.normal[tess.numVertexes];
+ 
+@@ -1357,16 +1368,16 @@
+ 
+ 			lat = ( newNormals[0] >> 8 ) & 0xff;
+ 			lng = ( newNormals[0] & 0xff );
+-			lat *= (FUNCTABLE_SIZE/256);
+-			lng *= (FUNCTABLE_SIZE/256);
++			
++			
+ 
+ 			// decode X as cos( lat ) * sin( long )
+ 			// decode Y as sin( lat ) * sin( long )
+ 			// decode Z as cos( long )
+ 
+-			outNormal[0] = tr.sinTable[(lat+(FUNCTABLE_SIZE/4))&FUNCTABLE_MASK] * tr.sinTable[lng];
+-			outNormal[1] = tr.sinTable[lat] * tr.sinTable[lng];
+-			outNormal[2] = tr.sinTable[(lng+(FUNCTABLE_SIZE/4))&FUNCTABLE_MASK];
++			outNormal[0] = sin256[lat + 64 & 255] * sin256[lng];
++			outNormal[1] = sin256[lat] * sin256[lng];
++			outNormal[2] = sin256[lng + 64 & 255];
+ 		}
+ 	} else {
+ 		//
+@@ -1393,20 +1404,20 @@
+ 			// FIXME: interpolate lat/long instead?
+ 			lat = ( newNormals[0] >> 8 ) & 0xff;
+ 			lng = ( newNormals[0] & 0xff );
+-			lat *= 4;
+-			lng *= 4;
+-			uncompressedNewNormal[0] = tr.sinTable[(lat+(FUNCTABLE_SIZE/4))&FUNCTABLE_MASK] * tr.sinTable[lng];
+-			uncompressedNewNormal[1] = tr.sinTable[lat] * tr.sinTable[lng];
+-			uncompressedNewNormal[2] = tr.sinTable[(lng+(FUNCTABLE_SIZE/4))&FUNCTABLE_MASK];
++			
++			
++			uncompressedNewNormal[0] = sin256[lat + 64 & 255] * sin256[lng];
++			uncompressedNewNormal[1] = sin256[lat] * sin256[lng];
++			uncompressedNewNormal[2] = sin256[lng + 64 & 255];
+ 
+ 			lat = ( oldNormals[0] >> 8 ) & 0xff;
+ 			lng = ( oldNormals[0] & 0xff );
+-			lat *= 4;
+-			lng *= 4;
++			
++			
+ 
+-			uncompressedOldNormal[0] = tr.sinTable[(lat+(FUNCTABLE_SIZE/4))&FUNCTABLE_MASK] * tr.sinTable[lng];
+-			uncompressedOldNormal[1] = tr.sinTable[lat] * tr.sinTable[lng];
+-			uncompressedOldNormal[2] = tr.sinTable[(lng+(FUNCTABLE_SIZE/4))&FUNCTABLE_MASK];
++			uncompressedOldNormal[0] = sin256[lat + 64 & 255] * sin256[lng];
++			uncompressedOldNormal[1] = sin256[lat] * sin256[lng];
++			uncompressedOldNormal[2] = sin256[lng + 64 & 255];
+ 
+ 			outNormal[0] = uncompressedOldNormal[0] * oldNormalScale + uncompressedNewNormal[0] * newNormalScale;
+ 			outNormal[1] = uncompressedOldNormal[1] * oldNormalScale + uncompressedNewNormal[1] * newNormalScale;
+@@ -1484,23 +1495,21 @@
+ ==============
+ */
+ static void RB_SurfaceFace( srfSurfaceFace_t *surf ) {
+-	int			i;
+-	unsigned	*indices;
++	int			i, ndx, Bob;
++	const byte	*indices, *colors;
++	const facePoint_t	*p;
+ 	glIndex_t	*tessIndexes;
+-	float		*v;
+-	float		*normal;
+-	int			ndx;
+-	int			Bob;
+-	int			numPoints;
+-	int			dlightBits;
++	const int	numPoints = surf->numPoints;
++	const int	dlightBits = surf->dlightBits;
++	const float	step = surf->coarse ? 1.0f : 1.0f / 16;
++	const float	x = surf->org[0], y = surf->org[1], z = surf->org[2];
++	const float	s = surf->st[0], t = surf->st[1], scale = surf->stScale;
+ 
+ 	RB_CHECKOVERFLOW( surf->numPoints, surf->numIndices );
+ 
+-	dlightBits = surf->dlightBits;
+ 	tess.dlightBits |= dlightBits;
+ 
+-	indices = ( unsigned * ) ( ( ( char  * ) surf ) + surf->ofsIndices );
+-
++	indices = R_FaceIndices( surf );
+ 	Bob = tess.numVertexes;
+ 	tessIndexes = tess.indexes + tess.numIndexes;
+ 	for ( i = surf->numIndices-1 ; i >= 0  ; i-- ) {
+@@ -1509,27 +1518,27 @@
+ 
+ 	tess.numIndexes += surf->numIndices;
+ 
+-	numPoints = surf->numPoints;
+-
+ 	if ( tess.shader->needsNormal ) {
+-		normal = surf->plane.normal;
+ 		for ( i = 0, ndx = tess.numVertexes; i < numPoints; i++, ndx++ ) {
+-			VectorCopy( normal, tess.normal[ndx] );
++			VectorCopy( surf->plane.normal, tess.normal[ndx] );
+ 		}
+ 	}
+ 
+-	for ( i = 0, v = surf->points[0], ndx = tess.numVertexes; i < numPoints; i++, v += VERTEXSIZE, ndx++ ) {
+-		VectorCopy( v, tess.xyz[ndx]);
+-		tess.texCoords[ndx][0][0] = v[3];
+-		tess.texCoords[ndx][0][1] = v[4];
+-		tess.texCoords[ndx][1][0] = v[5];
+-		tess.texCoords[ndx][1][1] = v[6];
+-		* ( unsigned int * ) &tess.vertexColors[ndx] = * ( unsigned int * ) &v[7];
++	colors = R_FaceColors( surf );
++	for ( i = 0, p = R_FacePoints( surf ), ndx = tess.numVertexes; i < numPoints; i++, p++, ndx++ ) {
++		tess.xyz[ndx][0] = x + p->xyz[0] * step;
++		tess.xyz[ndx][1] = y + p->xyz[1] * step;
++		tess.xyz[ndx][2] = z + p->xyz[2] * step;
++		tess.texCoords[ndx][0][0] = s + p->st[0] * scale;
++		tess.texCoords[ndx][0][1] = t + p->st[1] * scale;
++		tess.texCoords[ndx][1][0] = p->lightmap[0] * ( 1.0f / 65535 );
++		tess.texCoords[ndx][1][1] = p->lightmap[1] * ( 1.0f / 65535 );
++		* ( unsigned int * ) &tess.vertexColors[ndx] = * ( const unsigned int * ) colors;
++		if ( surf->colors ) colors += 4;
+ 		tess.vertexDlightBits[ndx] = dlightBits;
+ 	}
+ 
+-
+-	tess.numVertexes += surf->numPoints;
++	tess.numVertexes += numPoints;
+ }
+ 
+ 
+diff -Nur orig/efcode/renderergl1/tr_world.c cut/efcode/renderergl1/tr_world.c
+--- orig/efcode/renderergl1/tr_world.c
++++ cut/efcode/renderergl1/tr_world.c
+@@ -353,6 +353,14 @@
+ R_RecursiveWorldNode
+ ================
+ */
++static int R_NodeSide( const mnode_t *node, cplane_t *plane ) {
++	vec3_t	mins, maxs;
++
++	VectorCopy( node->mins, mins );
++	VectorCopy( node->maxs, maxs );
++	return BoxOnPlaneSide( mins, maxs, plane );
++}
++
+ static void R_RecursiveWorldNode( mnode_t *node, int planeBits, int dlightBits ) {
+ 
+ 	do {
+@@ -370,7 +378,7 @@
+ 			int		r;
+ 
+ 			if ( planeBits & 1 ) {
+-				r = BoxOnPlaneSide(node->mins, node->maxs, &tr.viewParms.frustum[0]);
++				r = R_NodeSide(node, &tr.viewParms.frustum[0]);
+ 				if (r == 2) {
+ 					return;						// culled
+ 				}
+@@ -380,7 +388,7 @@
+ 			}
+ 
+ 			if ( planeBits & 2 ) {
+-				r = BoxOnPlaneSide(node->mins, node->maxs, &tr.viewParms.frustum[1]);
++				r = R_NodeSide(node, &tr.viewParms.frustum[1]);
+ 				if (r == 2) {
+ 					return;						// culled
+ 				}
+@@ -390,7 +398,7 @@
+ 			}
+ 
+ 			if ( planeBits & 4 ) {
+-				r = BoxOnPlaneSide(node->mins, node->maxs, &tr.viewParms.frustum[2]);
++				r = R_NodeSide(node, &tr.viewParms.frustum[2]);
+ 				if (r == 2) {
+ 					return;						// culled
+ 				}
+@@ -400,7 +408,7 @@
+ 			}
+ 
+ 			if ( planeBits & 8 ) {
+-				r = BoxOnPlaneSide(node->mins, node->maxs, &tr.viewParms.frustum[3]);
++				r = R_NodeSide(node, &tr.viewParms.frustum[3]);
+ 				if (r == 2) {
+ 					return;						// culled
+ 				}
+@@ -411,7 +419,7 @@
+ 
+ 		}
+ 
+-		if ( node->contents != -1 ) {
++		if ( node->isLeaf ) {
+ 			break;
+ 		}
+ 
+@@ -430,7 +438,7 @@
+ 
+ 				if ( dlightBits & ( 1 << i ) ) {
+ 					dl = &tr.refdef.dlights[i];
+-					dist = DotProduct( dl->origin, node->plane->normal ) - node->plane->dist;
++					dist = DotProduct( dl->origin, NODE_PLANE( node )->normal ) - NODE_PLANE( node )->dist;
+ 					
+ 					if ( dist > -dl->radius ) {
+ 						newDlights[0] |= ( 1 << i );
+@@ -443,10 +451,10 @@
+ 		}
+ 
+ 		// recurse down the children, front side first
+-		R_RecursiveWorldNode (node->children[0], planeBits, newDlights[0] );
++		R_RecursiveWorldNode (NODE_CHILD( node, 0 ), planeBits, newDlights[0] );
+ 
+ 		// tail recurse
+-		node = node->children[1];
++		node = NODE_CHILD( node, 1 );
+ 		dlightBits = newDlights[1];
+ 	} while ( 1 );
+ 
+@@ -479,8 +487,8 @@
+ 		}
+ 
+ 		// add the individual surfaces
+-		mark = node->firstmarksurface;
+-		c = node->nummarksurfaces;
++		mark = tr.world->marksurfaces + node->u.firstmarksurface;
++		c = node->count;
+ 		while (c--) {
+ 			// the surface may have already been added if it
+ 			// spans multiple leafs
+@@ -509,15 +517,15 @@
+ 
+ 	node = tr.world->nodes;
+ 	while( 1 ) {
+-		if (node->contents != -1) {
++		if (node->isLeaf) {
+ 			break;
+ 		}
+-		plane = node->plane;
++		plane = NODE_PLANE( node );
+ 		d = DotProduct (p,plane->normal) - plane->dist;
+ 		if (d > 0) {
+-			node = node->children[0];
++			node = NODE_CHILD( node, 0 );
+ 		} else {
+-			node = node->children[1];
++			node = NODE_CHILD( node, 1 );
+ 		}
+ 	}
+ 	
+@@ -534,6 +542,9 @@
+ 		return tr.world->novis;
+ 	}
+ 
++	if ( tr.externalVisData ) {
++		return ri.CM_ClusterPVS( cluster );	// packed, one row at a time
++	}
+ 	return tr.world->vis + cluster * tr.world->clusterBytes;
+ }
+ 
+@@ -601,9 +612,7 @@
+ 
+ 	if ( r_novis->integer || tr.viewCluster == -1 ) {
+ 		for (i=0 ; i<tr.world->numnodes ; i++) {
+-			if (tr.world->nodes[i].contents != CONTENTS_SOLID) {
+-				tr.world->nodes[i].visframe = tr.visCount;
+-			}
++			tr.world->nodes[i].visframe = tr.visCount;
+ 		}
+ 		return;
+ 	}
+@@ -631,7 +640,7 @@
+ 			if (parent->visframe == tr.visCount)
+ 				break;
+ 			parent->visframe = tr.visCount;
+-			parent = parent->parent;
++			parent = parent->parent == 0xffff ? NULL : tr.world->nodes + parent->parent;
+ 		} while (parent);
+ 	}
+ }
+diff -Nur orig/efcode/server/server.h cut/efcode/server/server.h
+--- orig/efcode/server/server.h
++++ cut/efcode/server/server.h
+@@ -79,7 +79,7 @@
+ 	int				timeResidual;		// <= 1000 / sv_frame->value
+ 	int				nextFrameTime;		// when time > nextFrameTime, process world
+ 	char			*configstrings[MAX_CONFIGSTRINGS];
+-	svEntity_t		svEntities[MAX_GENTITIES];
++	svEntity_t		svEntities[1];
+ 
+ 	char			*entityParsePoint;	// used during game VM init
+ 
+@@ -134,7 +134,7 @@
+ 	clientState_t	state;
+ 	char			userinfo[MAX_INFO_STRING];		// name, etc
+ 
+-	char			reliableCommands[MAX_RELIABLE_COMMANDS][MAX_STRING_CHARS];
++	char			*reliableCommands[MAX_RELIABLE_COMMANDS];	// see SV_ReliableCommand
+ 	int				reliableSequence;		// last added reliable message, not necessarily sent or acknowledged yet
+ 	int				reliableAcknowledge;	// last acknowledged reliable message
+ 	int				reliableSent;			// last sent reliable message, not necessarily acknowledged yet
+@@ -211,7 +211,7 @@
+ // MAX_CHALLENGES is made large to prevent a denial
+ // of service attack that could cycle all of them
+ // out before legitimate users connected
+-#define	MAX_CHALLENGES	2048
++#define	MAX_CHALLENGES	16
+ // Allow a certain amount of challenges to have the same IP address
+ // to make it a bit harder to DOS one single IP address from connecting
+ // while not allowing a single ip to grab all challenge resources
+@@ -251,7 +251,7 @@
+ 	int			masterResolveTime[MAX_MASTER_SERVERS]; // next svs.time that server should do dns lookup for master server
+ } serverStatic_t;
+ 
+-#define SERVER_MAXBANS	1024
++#define SERVER_MAXBANS	8
+ // Structure for managing bans
+ typedef struct
+ {
+@@ -400,6 +400,8 @@
+ // sv_snapshot.c
+ //
+ void SV_AddServerCommand( client_t *client, const char *cmd );
++char *SV_ReliableCommand( client_t *client, int sequence );
++void SV_FreeReliableCommands( client_t *client );
+ void SV_UpdateServerCommandsToClient( client_t *client, msg_t *msg );
+ void SV_WriteFrameToClient (client_t *client, msg_t *msg);
+ void SV_SendMessageToClient( msg_t *msg, client_t *client );
+diff -Nur orig/efcode/server/sv_bot.c cut/efcode/server/sv_bot.c
+--- orig/efcode/server/sv_bot.c
++++ cut/efcode/server/sv_bot.c
+@@ -586,11 +586,11 @@
+ 	cl->reliableAcknowledge++;
+ 	index = cl->reliableAcknowledge & ( MAX_RELIABLE_COMMANDS - 1 );
+ 
+-	if ( !cl->reliableCommands[index][0] ) {
++	if ( !SV_ReliableCommand( cl, index )[0] ) {
+ 		return qfalse;
+ 	}
+ 
+-	Q_strncpyz( buf, cl->reliableCommands[index], size );
++	Q_strncpyz( buf, SV_ReliableCommand( cl, index ), size );
+ 	return qtrue;
+ }
+ 
+diff -Nur orig/efcode/server/sv_client.c cut/efcode/server/sv_client.c
+--- orig/efcode/server/sv_client.c
++++ cut/efcode/server/sv_client.c
+@@ -536,6 +536,7 @@
+ 			// if they're all bots
+ 			if (count >= sv_maxclients->integer - startIndex) {
+ 				SV_DropClient(&svs.clients[sv_maxclients->integer - 1], "only bots on server");
++	SV_FreeReliableCommands( newcl );
+ 				newcl = &svs.clients[sv_maxclients->integer - 1];
+ 			}
+ 			else {
+@@ -1921,7 +1922,7 @@
+ 	// also use the message acknowledge
+ 	key ^= cl->messageAcknowledge;
+ 	// also use the last acknowledged server command in the key
+-	key ^= MSG_HashKey(cl->reliableCommands[ cl->reliableAcknowledge & (MAX_RELIABLE_COMMANDS-1) ], 32);
++	key ^= MSG_HashKey(SV_ReliableCommand( cl, cl->reliableAcknowledge ), 32);
+ 
+ 	#endif
+ 
+diff -Nur orig/efcode/server/sv_init.c cut/efcode/server/sv_init.c
+--- orig/efcode/server/sv_init.c
++++ cut/efcode/server/sv_init.c
+@@ -289,7 +289,7 @@
+ 		svs.numSnapshotEntities = sv_maxclients->integer * PACKET_BACKUP * MAX_SNAPSHOT_ENTITIES;
+ 	} else {
+ 		// we don't need nearly as many when playing locally
+-		svs.numSnapshotEntities = sv_maxclients->integer * 4 * MAX_SNAPSHOT_ENTITIES;
++		svs.numSnapshotEntities = sv_maxclients->integer * 4 * 64;
+ 	}
+ 	svs.initialized = qtrue;
+ 
+@@ -346,6 +346,11 @@
+ 	}
+ 
+ 	// free old clients arrays
++	for ( i = 0 ; i < oldMaxClients ; i++ ) {
++		if ( svs.clients[i].state < CS_CONNECTED ) {
++			SV_FreeReliableCommands( &svs.clients[i] );
++		}
++	}
+ 	Z_Free( svs.clients );
+ 
+ 	// allocate new clients
+@@ -367,7 +372,7 @@
+ 		svs.numSnapshotEntities = sv_maxclients->integer * PACKET_BACKUP * MAX_SNAPSHOT_ENTITIES;
+ 	} else {
+ 		// we don't need nearly as many when playing locally
+-		svs.numSnapshotEntities = sv_maxclients->integer * 4 * MAX_SNAPSHOT_ENTITIES;
++		svs.numSnapshotEntities = sv_maxclients->integer * 4 * 64;
+ 	}
+ }
+ 
+@@ -819,7 +824,10 @@
+ 		int index;
+ 		
+ 		for(index = 0; index < sv_maxclients->integer; index++)
+-			SV_FreeClient(&svs.clients[index]);
++			{
++				SV_FreeClient(&svs.clients[index]);
++				SV_FreeReliableCommands(&svs.clients[index]);
++			}
+ 		
+ 		Z_Free(svs.clients);
+ 	}
+diff -Nur orig/efcode/server/sv_main.c cut/efcode/server/sv_main.c
+--- orig/efcode/server/sv_main.c
++++ cut/efcode/server/sv_main.c
+@@ -104,6 +104,43 @@
+ 
+ /*
+ ======================
++SV_ReliableCommand
++
++The strings are in the zone, each with its own length: 64 times the greatest
++length for each client is 64 KB, for strings of 50 characters.
++======================
++*/
++char *SV_ReliableCommand( client_t *client, int sequence ) {
++	static char	none[4];
++	char		*cmd = client->reliableCommands[ sequence & ( MAX_RELIABLE_COMMANDS - 1 ) ];
++
++	return cmd ? cmd : none;
++}
++
++static void SV_SetReliableCommand( client_t *client, int index, const char *cmd ) {
++	char	*old = client->reliableCommands[ index ];
++	char	text[MAX_STRING_CHARS];
++
++	Q_strncpyz( text, cmd, sizeof( text ) );
++	client->reliableCommands[ index ] = CopyString( text );
++	if ( old ) {
++		Z_Free( old );
++	}
++}
++
++void SV_FreeReliableCommands( client_t *client ) {
++	int		i;
++
++	for ( i = 0; i < MAX_RELIABLE_COMMANDS; i++ ) {
++		if ( client->reliableCommands[i] ) {
++			Z_Free( client->reliableCommands[i] );
++			client->reliableCommands[i] = NULL;
++		}
++	}
++}
++
++/*
++======================
+ SV_ReplacePendingServerCommands
+ 
+ FIXME: This is ugly
+@@ -116,11 +153,11 @@
+ 	for ( i = client->reliableSent+1; i <= client->reliableSequence; i++ ) {
+ 		index = i & ( MAX_RELIABLE_COMMANDS - 1 );
+ 		//
+-		if ( !Q_strncmp(cmd, client->reliableCommands[ index ], strlen("cs")) ) {
++		if ( !Q_strncmp(cmd, SV_ReliableCommand( client, index ), strlen("cs")) ) {
+ 			sscanf(cmd, "cs %i", &csnum1);
+-			sscanf(client->reliableCommands[ index ], "cs %i", &csnum2);
++			sscanf(SV_ReliableCommand( client, index ), "cs %i", &csnum2);
+ 			if ( csnum1 == csnum2 ) {
+-				Q_strncpyz( client->reliableCommands[ index ], cmd, sizeof( client->reliableCommands[ index ] ) );
++				SV_SetReliableCommand( client, index, cmd );
+ 				/*
+ 				if ( client->netchan.remoteAddress.type != NA_BOT ) {
+ 					Com_Printf( "WARNING: client %i removed double pending config string %i: %s\n", client-svs.clients, csnum1, cmd );
+@@ -169,14 +206,14 @@
+ 
+ 		Com_Printf( "===== pending server commands =====\n" );
+ 		for ( i = client->reliableAcknowledge + 1 ; i <= client->reliableSequence ; i++ ) {
+-			Com_Printf( "cmd %5d: %s\n", i, client->reliableCommands[ i & (MAX_RELIABLE_COMMANDS-1) ] );
++			Com_Printf( "cmd %5d: %s\n", i, SV_ReliableCommand( client, i ) );
+ 		}
+ 		Com_Printf( "cmd %5d: %s\n", i, cmd );
+ 		SV_DropClient( client, "Server command overflow" );
+ 		return;
+ 	}
+ 	index = client->reliableSequence & ( MAX_RELIABLE_COMMANDS - 1 );
+-	Q_strncpyz( client->reliableCommands[ index ], cmd, sizeof( client->reliableCommands[ index ] ) );
++	SV_SetReliableCommand( client, index, cmd );
+ }
+ 
+ 
+@@ -387,7 +424,7 @@
+ */
+ 
+ // This is deliberately quite large to make it more of an effort to DoS
+-#define MAX_BUCKETS			16384
++#define MAX_BUCKETS			256
+ #define MAX_HASHES			1024
+ 
+ static leakyBucket_t buckets[ MAX_BUCKETS ];
+diff -Nur orig/efcode/server/sv_net_chan.c cut/efcode/server/sv_net_chan.c
+--- orig/efcode/server/sv_net_chan.c
++++ cut/efcode/server/sv_net_chan.c
+@@ -111,7 +111,7 @@
+ 	msg->bit = sbit;
+ 	msg->readcount = srdc;
+ 
+-	string = (byte *)client->reliableCommands[ reliableAcknowledge & (MAX_RELIABLE_COMMANDS-1) ];
++	string = (byte *)SV_ReliableCommand( client, reliableAcknowledge );
+ 	index = 0;
+ 	//
+ 	key = client->challenge ^ serverId ^ messageAcknowledge;
+diff -Nur orig/efcode/server/sv_snapshot.c cut/efcode/server/sv_snapshot.c
+--- orig/efcode/server/sv_snapshot.c
++++ cut/efcode/server/sv_snapshot.c
+@@ -293,7 +293,7 @@
+ 	for ( i = client->reliableAcknowledge + 1 ; i <= client->reliableSequence ; i++ ) {
+ 		MSG_WriteByte( msg, svc_serverCommand );
+ 		MSG_WriteLong( msg, i );
+-		MSG_WriteString( msg, client->reliableCommands[ i & (MAX_RELIABLE_COMMANDS-1) ] );
++		MSG_WriteString( msg, SV_ReliableCommand( client, i ) );
+ 	}
+ 	client->reliableSent = client->reliableSequence;
+ }
+diff -Nur orig/efcode/sys/sys_unix.c cut/efcode/sys/sys_unix.c
+--- orig/efcode/sys/sys_unix.c
++++ cut/efcode/sys/sys_unix.c
+@@ -198,6 +198,15 @@
+ {
+ 	struct timeval tp;
+ 
++#ifndef ESP_PLATFORM
++	// EF_CLOCK=1: a clock of its own, so that two runs are the same: it moves by sleeps, and by 1 ms in 64 looks at it
++	extern int ef_clock;
++	static int looks;
++	if (!ef_clock)
++		ef_clock = getenv("EF_CLOCK") ? 1000 : -1;
++	if (ef_clock > 0)
++		return ef_clock += ++looks % 64 == 0;
++#endif
+ 	gettimeofday(&tp, NULL);
+ 
+ 	if (!sys_timeBase)

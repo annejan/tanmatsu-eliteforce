@@ -1,0 +1,120 @@
+map stasis2 24 60
+1000 +button2
+1300 -button2
+1500 god
+1700 r_lodbias
+1600 cl_yawspeed 60
+3000 measure
+3000 +right
+6000 shot stasis2_1
+6100 measure
+9000 -right
+9000 +forward
+11500 -forward
+11500 +left
+14500 shot stasis2_2
+14600 measure
+15000 +attack
+16500 -attack
+17500 -left
+17500 +forward
+20000 -forward
+20000 +right
+23000 stop
+23000 -right
+23000 shot stasis2_3
+map borg3 12 45
+1000 +button2
+1300 -button2
+1500 god
+1700 r_lodbias
+3000 measure
+3000 +right
+8000 shot borg3_1
+8100 measure
+8200 +forward
+10500 -forward
+10500 -right
+11000 shot borg3_2
+11100 stop
+11500 r_lodbias 0
+map stasis2 24 60
+1000 +button2
+1300 -button2
+1500 god
+1700 r_lodbias
+1600 cl_yawspeed 60
+3000 measure
+3000 +right
+6000 shot stasis2a_1
+6100 measure
+9000 -right
+9000 +forward
+11500 -forward
+11500 +left
+14500 shot stasis2a_2
+14600 measure
+15000 +attack
+16500 -attack
+17500 -left
+17500 +forward
+20000 -forward
+20000 +right
+23000 stop
+23000 -right
+23000 shot stasis2a_3
+map borg3 12 45
+1000 +button2
+1300 -button2
+1500 god
+1700 r_lodbias
+3000 measure
+3000 +right
+8000 shot borg3a_1
+8100 measure
+8200 +forward
+10500 -forward
+10500 -right
+11000 shot borg3a_2
+11100 stop
+11500 r_lodbias 1
+map stasis2 24 60
+1000 +button2
+1300 -button2
+1500 god
+1700 r_lodbias
+1600 cl_yawspeed 60
+3000 measure
+3000 +right
+6000 shot stasis2b_1
+6100 measure
+9000 -right
+9000 +forward
+11500 -forward
+11500 +left
+14500 shot stasis2b_2
+14600 measure
+15000 +attack
+16500 -attack
+17500 -left
+17500 +forward
+20000 -forward
+20000 +right
+23000 stop
+23000 -right
+23000 shot stasis2b_3
+map borg3 12 45
+1000 +button2
+1300 -button2
+1500 god
+1700 r_lodbias
+3000 measure
+3000 +right
+8000 shot borg3b_1
+8100 measure
+8200 +forward
+10500 -forward
+10500 -right
+11000 shot borg3b_2
+11100 stop
+11500 r_lodbias 1

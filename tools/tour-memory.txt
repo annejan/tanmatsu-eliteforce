@@ -1,0 +1,90 @@
+map borg1 36 90
+1000 +button2
+1300 -button2
+1500 god
+1600 cl_yawspeed 60
+3000 measure
+3000 +right
+6000 shot borg1_1
+6100 measure
+9000 -right
+9000 +forward
+11500 -forward
+11500 +left
+14500 shot borg1_2
+14600 measure
+15000 +attack
+16500 -attack
+17500 -left
+17500 +forward
+20000 -forward
+20000 +right
+23000 stop
+23000 -right
+23000 shot borg1_3
+23500 player
+24000 await
+24000 use t96
+24200 player
+24300 +button2
+24600 -button2
+25500 measure
+25500 +right
+29500 shot change_1
+29500 -right
+29600 measure
+29600 +forward
+32000 -forward
+32500 stop
+33000 player
+33000 shot change_2
+map stasis2 24 60
+1000 +button2
+1300 -button2
+1500 god
+1600 cl_yawspeed 60
+3000 measure
+3000 +right
+6000 shot stasis2_1
+6100 measure
+9000 -right
+9000 +forward
+11500 -forward
+11500 +left
+14500 shot stasis2_2
+14600 measure
+15000 +attack
+16500 -attack
+17500 -left
+17500 +forward
+20000 -forward
+20000 +right
+23000 stop
+23000 -right
+23000 shot stasis2_3
+map borg3 12 45
+1000 +button2
+1300 -button2
+1500 god
+3000 measure
+3000 +right
+8000 shot borg3_1
+8100 measure
+8200 +forward
+10500 -forward
+10500 -right
+11000 shot borg3_2
+11100 stop
+map voy16 12 45
+1000 +button2
+1300 -button2
+1500 god
+3000 measure
+3000 +right
+8000 shot voy16_1
+8100 measure
+8200 +forward
+10500 -forward
+10500 -right
+11000 shot voy16_2
+11100 stop

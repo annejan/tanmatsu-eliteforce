@@ -1,0 +1,1055 @@
+diff -Nur orig/sp/sp_bridge.cpp cut/sp/sp_bridge.cpp
+--- orig/sp/sp_bridge.cpp
++++ cut/sp/sp_bridge.cpp
+@@ -1,3 +1,4 @@
++#include <stddef.h>
+ // sp_bridge.cpp — GetGameAPI bridge: hosts the SP game module (libefgame.so) inside the
+ // reused HM engine. Fills game_import_t from the engine's real FS/CM/cvar services + a
+ // minimal CM-backed world, loads a map, and drives ge->Init / ge->RunFrame.
+@@ -89,6 +90,11 @@
+     int   FS_GetFileList( const char *path, const char *ext, char *listbuf, int bufsize );
+     // CM (collision) — model 0 = world BSP
+     void  CM_LoadMap( const char *name, qboolean clientload, int *checksum );
++    void  ef_load_phase( const char *done );	// qcommon/ef_card.c
++    int   ef_load_part( int part, int ( *load )( const char *name ), const char *name );	// part: 0 model, 1 skin, 2 shader, 3 sound, 4 file
++    void  ef_load_part_add( int part, int64_t from );
++    int64_t ef_us( void );
++    void  S_ForgetSounds( void );				// client/snd_dma.c
+     void  CM_ClearMap( void );              // EF1 SP 1:1: paired with Hunk_Clear in SV_SpawnServer
+     void  Hunk_Clear( void );               // reclaim the permanent hunk between maps (see SP_FinishTransition)
+     char *CM_EntityString( void );
+@@ -263,7 +269,29 @@
+ // ---- minimal server world (entities link here so EntitiesInBox/trace can find them) ----
+ #define SP_MAX_ENT 1024
+ static gentity_t *g_linked[SP_MAX_ENT];
++// Their absmin and absmax, side by side. Every trace asks all entities, and most of them are elsewhere: this way it does
++// not have to look at the entity itself, which is a line of the cache each. As old as the last link, as those two are.
++typedef struct { float min[3], max[3]; } linkBox_t;
++static linkBox_t g_linkBox[SP_MAX_ENT];
+ static int        g_numLinked = 0;
++// Which places of g_linked have a box in a strip of the map: strips of 256 units in x and in y, which start again after
++// 64. A trace looks at the few in both of its strips, not at all 560. A strip's 128 bytes are one line of the cache.
++#define LINK_STRIPS 64
++#define LINK_WORDS ( SP_MAX_ENT / 32 )
++static unsigned g_linkStrip[2][LINK_STRIPS][LINK_WORDS] __attribute__((aligned(128)));
++static short    g_linkAt[SP_MAX_ENT];       // for each entity its place in g_linked, if that place has it
++static inline int SP_StripOf( float v ){ return (int)floorf( v * ( 1.0f / 256 ) ); }
++static void SP_LinkMark( int i, qboolean on ){
++    for( int a = 0; a < 2; a++ ){
++        const int first = SP_StripOf( g_linkBox[i].min[a] ), last = SP_StripOf( g_linkBox[i].max[a] );
++        const int n = (unsigned)( last - first ) >= LINK_STRIPS ? LINK_STRIPS : last - first + 1;
++        for( int k = 0; k < n; k++ ){
++            unsigned *w = &g_linkStrip[a][( first + k ) & ( LINK_STRIPS - 1 )][i >> 5];
++            if( on ) *w |= 1u << ( i & 31 ); else *w &= ~( 1u << ( i & 31 ) );
++        }
++    }
++}
++static void SP_LinkClear( void ){ g_numLinked = 0; memset( g_linkStrip, 0, sizeof( g_linkStrip ) ); }
+ static char       g_curMap[64] = {0};   // current SP map name (for save framing + transitions)
+ static int        g_entClip[SP_MAX_ENT];   // bmodel clipHandle per entity number (for mover traces)
+ static int        g_entArea[SP_MAX_ENT][2]; // [0]=areanum [1]=areanum2 (-1 none); per-entity, set at link (retail svEntity_t)
+@@ -276,21 +304,34 @@
+ 
+ 
+ #define CS_MAX 1024
+-static char g_configstrings[CS_MAX][1024];
++// Strings as long as they are, in place of 1 MB of fixed ones.
++static char *g_csText[CS_MAX];
++static void  CS_Set( int n, const char *s ){
++    free( g_csText[n] ); g_csText[n] = NULL;
++    if( !s || !s[0] ) return;
++    int l = (int)strlen(s); if( l > 1023 ) l = 1023;
++    char *c = (char*)malloc( l + 1 ); if( !c ) return;
++    memcpy( c, s, l ); c[l] = 0; g_csText[n] = c;
++}
++static void  CS_Clear( void ){ for( int i = 0; i < CS_MAX; i++ ) CS_Set( i, NULL ); }
++static const char *SP_Va( const char *fmt, const char *a ){ static char b[1024]; snprintf( b, sizeof(b), fmt, a ); return b; }
++struct cs_text_t { const char *operator[]( int n ) const { return g_csText[n] ? g_csText[n] : ""; } };
++static const cs_text_t g_configstrings;
+ 
+ // EF1 SP 1:1 load-from-save background: the loaded savegame's 256x256 RGBA 'SHOT' screenshot, stashed by
+ // SP_LoadGameFile so the loading screen's cgi_R_DrawScreenShot (CG_DrawInformation's eFULL branch) can blit it
+ // fullscreen behind the LCARS bar — exactly as retail's engine draws its stored 'SHOT' buffer (unk_575034).
+ // Bottom-up like the save-menu thumbnail; the cgame passes a negative height so RB_StretchPic flips it upright.
+-static unsigned char g_loadShot[256*256*4];
+-static int           g_loadShotValid = 0;
++static unsigned char *g_loadShot;	// only from a load until the game runs
++static void SP_DropLoadShot( void ){ free( g_loadShot ); g_loadShot = NULL; }
+ 
+ // server->client command channel (subtitles, objectives, centerprints, music...). The game calls
+ // gi.SendServerCommand; the cgame pulls them by sequence via CG_GETSERVERCOMMAND up to the snapshot's
+ // serverCommandSequence (cg_servercmds.cpp CG_ExecuteNewServerCommands).
+ #define SC_RING 256
+-static char g_svCmds[SC_RING][1024];
++static char *g_svCmds[SC_RING];
+ static int  g_svCmdSeq = 0;          // latest server command sequence number
++static char g_transMap[64] = {0}, g_transSpawn[64] = {0};   // a change of level that is under way
+ static int  g_snapNum   = 1;         // snapshot sequence (declared early: reset in SP_SpawnServer per map)
+ static int  g_cmdNum    = 1;         // usercmd sequence
+ 
+@@ -299,14 +340,56 @@
+ // CG_GETSNAPSHOT(num) return DISTINCT numbered snapshots so cg.snap (N) and cg.nextSnap (N+1) carry
+ // serverTimes 50ms apart -> CG_CalcEntityLerpPositions / CG_InterpolatePlayerState interpolate instead of
+ // teleporting. g_snap (the scratch) is copied into the ring at the end of BuildSnapshot. SNAP_RING power-of-2 >=2.
+-#define SNAP_RING 4
+-static snapshot_t g_snapHist[SNAP_RING];
++#define SNAP_RING 2
++static snapshot_t *g_snapHist[SNAP_RING];	// as long as their entities
++#define SNAP_SIZE(n) ( offsetof( snapshot_t, entities ) + (n) * sizeof( snapEntity_t ) )
++// The states that the snapshots point to: for each entity the newest and the one before it, as the ring holds two snapshots.
++// Most entities are the same from one tick to the next. A hash of 32 bits finds the ones that are not: a wrong "the same"
++// comes once in 4,000,000,000 changes, and the entity's next change repairs it.
++#define SNAP_BLOCK 32
++static struct snapStates_s { entityState_t s[SNAP_BLOCK][2]; } *g_snapStates[MAX_GENTITIES / SNAP_BLOCK];
++static struct { unsigned hash, version, newest; } g_snapEnt[MAX_GENTITIES];	// version 0: no state yet
++static unsigned g_snapVersion = 0;      // the last one given; it never starts again
++static void SP_SnapClear( void ){
++    for( int i = 0; i < SNAP_RING; i++ ) { free( g_snapHist[i] ); g_snapHist[i] = NULL; }
++    for( int i = 0; i < MAX_GENTITIES / SNAP_BLOCK; i++ ) { free( g_snapStates[i] ); g_snapStates[i] = NULL; }
++    memset( g_snapEnt, 0, sizeof( g_snapEnt ) );
++}
++static void SP_SnapEntity( snapEntity_t *to, const entityState_t *s, int num, qboolean mute ){
++    const unsigned *w = (const unsigned *)s;
++    unsigned h = mute ? 0x9E3779B9u : 0;
++    for( unsigned i = 0; i < sizeof( *s ) / 4; i += 2 ){
++        h = ( h ^ w[i] ) * 0x85EBCA6Bu;
++        h = ( ( h ^ h >> 15 ) ^ w[i+1] ) * 0xC2B2AE35u;
++        h ^= h >> 13;
++    }
++    snapStates_s **block = &g_snapStates[num / SNAP_BLOCK];
++    if( !*block ) *block = (snapStates_s*)calloc( 1, sizeof( **block ) );
++    entityState_t *states = ( *block )->s[num % SNAP_BLOCK];
++    if( g_snapEnt[num].hash != h || !g_snapEnt[num].version ){
++        g_snapEnt[num].hash = h;
++        g_snapEnt[num].version = ++g_snapVersion;
++        g_snapEnt[num].newest ^= 1;
++        states[g_snapEnt[num].newest] = *s;
++        if( mute ) states[g_snapEnt[num].newest].loopSound = 0;
++    }
++    to->number = s->number;
++    to->version = g_snapEnt[num].version;
++    to->state = &states[g_snapEnt[num].newest];
++}
++typedef char snap_words_even[( sizeof( entityState_t ) & 7 ) == 0 ? 1 : -1];
+ static int        g_snapBaseTime = 0;        // serverTime of snapshot #1 this map (cg.time clamp floor)
+ #define SP_SV_FRAMEMSEC   50
+ #define SP_INTERP_DELAY   50                  // trail newest snap by one tick so a nextSnap always exists
+ #define SP_MAX_CATCHUP    5                   // drain at most 5 ticks (250ms) per render frame (hitch cap)
+ #define SP_SKIP_MAX_TICKS 200                 // cutscene skip: up to 200 ticks (10 s of game time) per frame...
+-#define SP_SKIP_BUDGET_MS 12                  // ...or 12 ms of real time, whichever comes first
++#ifdef ESP_PLATFORM
++// A tick takes 20 to 40 ms on the badge. With 12 ms a picture had one, and a scene took longer to skip than to watch.
++#define SP_SKIP_BUDGET_MS 300
++#else
++#define SP_SKIP_BUDGET_MS SP_SkipBudget()     // ...or 12 ms of real time, whichever comes first
++static int SP_SkipBudget( void ){ const char *e = getenv( "EF_SKIP_MS" ); return e ? atoi( e ) : 12; }
++#endif
+ static int        g_simResidual = 0;          // millisecond accumulator (retail sv.timeResidual)
+ 
+ // ---- savegame: byte-compatible with retail .sav (verified against real PC saves) ----
+@@ -320,6 +403,23 @@
+ static gentity_t *SP_GEntity( int num ){ return (gentity_t*)((unsigned char*)ge->gentities + ge->gentitySize*num); }
+ 
+ // ----- world implementations -----
++// in g_linked once, with its box
++static void SP_LinkBox( gentity_t *ent ){
++    const int num = SP_EntNum( ent );
++    if( num < 0 || num >= SP_MAX_ENT ) return;
++    int li = g_linkAt[num];
++    if( li < g_numLinked && g_linked[li] == ent ){
++        linkBox_t *b = &g_linkBox[li];
++        if( VectorCompare( b->min, ent->absmin ) && VectorCompare( b->max, ent->absmax ) ) return;
++        SP_LinkMark( li, qfalse );
++    } else {
++        if( g_numLinked >= SP_MAX_ENT ) return;
++        li = g_numLinked++;
++        g_linked[li] = ent; g_linkAt[num] = li;
++    }
++    VectorCopy( ent->absmin, g_linkBox[li].min ); VectorCopy( ent->absmax, g_linkBox[li].max );
++    SP_LinkMark( li, qtrue );
++}
+ static void W_LinkEntity( gentity_t *ent ){
+     // derive absmin/absmax from currentOrigin + mins/maxs. A ROTATED brush model (non-zero
+     // currentAngles) must expand to a rotation-safe radius cube, exactly like retail SV_LinkEntity
+@@ -391,16 +491,59 @@
+     // vanished from EntitiesInBox/W_Trace (no trigger touch, no collision). Search-add (list is small).
+     ent->linked = qtrue;
+     {
+-        int li; qboolean present = qfalse;
+-        for(li=0; li<g_numLinked; li++){ if(g_linked[li]==ent){ present = qtrue; break; } }
+-        if(!present && g_numLinked < SP_MAX_ENT) g_linked[g_numLinked++] = ent;
++        SP_LinkBox( ent );
+     }
+ }
+ static void W_UnlinkEntity( gentity_t *ent ){
+     if(!ent->linked) return;
+     ent->linked = qfalse;
+-    for(int i=0;i<g_numLinked;i++) if(g_linked[i]==ent){ g_linked[i]=g_linked[--g_numLinked]; break; }
+-}
++    const int num = SP_EntNum( ent );
++    if( num < 0 || num >= SP_MAX_ENT ) return;
++    const int i = g_linkAt[num];
++    if( i >= g_numLinked || g_linked[i] != ent ) return;
++    SP_LinkMark( i, qfalse );
++    const int last = --g_numLinked;
++    if( i != last ){
++        SP_LinkMark( last, qfalse );
++        g_linked[i] = g_linked[last]; g_linkBox[i] = g_linkBox[last]; g_linkAt[SP_EntNum( g_linked[i] )] = i;
++        SP_LinkMark( i, qtrue );
++    }
++}
++static inline qboolean SP_BoxApart( int i, const float *mins, const float *maxs ){
++    const linkBox_t *b = &g_linkBox[i];
++    return b->min[0] > maxs[0] || b->max[0] < mins[0] || b->min[1] > maxs[1] || b->max[1] < mins[1] || b->min[2] > maxs[2] || b->max[2] < mins[2];
++}
++// The places in g_linked whose box may touch this one, in their order: for( linkWalk_t w( mins, maxs ); w.next(); ) w.at
++struct linkWalk_t {
++    const float *mins, *maxs;
++    unsigned bits, x[LINK_WORDS], y[LINK_WORDS];
++    int at, word, words;
++    static void strips( unsigned *to, int words, int axis, float lo, float hi ){
++        const int first = SP_StripOf( lo ), last = SP_StripOf( hi );
++        const int n = (unsigned)( last - first ) >= LINK_STRIPS ? LINK_STRIPS : last - first + 1;
++        const unsigned *s = g_linkStrip[axis][first & ( LINK_STRIPS - 1 )];
++        for( int w = 0; w < words; w++ ) to[w] = s[w];
++        for( int k = 1; k < n; k++ ){
++            s = g_linkStrip[axis][( first + k ) & ( LINK_STRIPS - 1 )];
++            for( int w = 0; w < words; w++ ) to[w] |= s[w];
++        }
++    }
++    linkWalk_t( const float *mn, const float *mx ) : mins( mn ), maxs( mx ), bits( 0 ), at( -1 ), word( -1 ), words( ( g_numLinked + 31 ) >> 5 ){
++        strips( x, words, 0, mn[0], mx[0] );
++        strips( y, words, 1, mn[1], mx[1] );
++    }
++    bool next( void ){
++        for(;;){
++            while( !bits ){
++                if( ++word >= words ) return false;
++                bits = x[word] & y[word];
++            }
++            at = word * 32 + __builtin_ctz( bits );
++            bits &= bits - 1;
++            if( !SP_BoxApart( at, mins, maxs ) ) return true;
++        }
++    }
++};
+ static void W_Trace( trace_t *results, const vec3_t start, const vec3_t mins, const vec3_t maxs,
+                      const vec3_t end, int passEntityNum, int contentmask ){
+     // 1) world BSP
+@@ -416,8 +559,9 @@
+     const float *lmins = mins ? mins : vz, *lmaxs = maxs ? maxs : vz;
+     vec3_t tmins, tmaxs;
+     for(int k=0;k<3;k++){
+-        tmins[k] = (start[k]<end[k]?start[k]:end[k]) + lmins[k] - 1;
+-        tmaxs[k] = (start[k]>end[k]?start[k]:end[k]) + lmaxs[k] + 1;
++        const float to = results->endpos[k];    // what lies behind the world's wall can not stop it first
++        tmins[k] = (start[k]<to?start[k]:to) + lmins[k] - 1;
++        tmaxs[k] = (start[k]>to?start[k]:to) + lmaxs[k] + 1;
+     }
+     // Owner-based skipping (retail SV_ClipMoveToEntities): a trace must ignore not just the
+     // pass entity itself but anything OWNED by it (its own projectiles), its OWNER, and siblings sharing that
+@@ -425,8 +569,8 @@
+     // on the muzzle") and a player riding a mover he owns self-blocks. EF gentity has `gentity_t *owner`.
+     gentity_t* passEnt   = (passEntityNum>=0 && passEntityNum<ge->num_entities) ? SP_GEntity(passEntityNum) : NULL;
+     gentity_t* passOwner = passEnt ? passEnt->owner : NULL;
+-    for(int i=0;i<g_numLinked;i++){
+-        gentity_t* e = g_linked[i];
++    for( linkWalk_t w( tmins, tmaxs ); w.next(); ){
++        gentity_t* e = g_linked[w.at];
+         int eNum = SP_EntNum(e);
+         if(eNum == passEntityNum || eNum < 0 || eNum >= SP_MAX_ENT) continue;
+         if(passEnt){
+@@ -476,8 +620,8 @@
+     // Retail SV_PointContents ORs in every overlapping brush-model's real contents. The world-only stub missed
+     // water/lava/slime/fog/trigger volumes attached to func_* brush models (moving water, force-fields, content
+     // brushes) -> drowning/fog/content-gated triggers on bmodels misbehaved. Walk the linked bmodels.
+-    for(int i=0;i<g_numLinked;i++){
+-        gentity_t* e = g_linked[i];
++    for( linkWalk_t w( p, p ); w.next(); ){
++        gentity_t* e = g_linked[w.at];
+         if(e == NULL || !e->bmodel || e->s.modelindex <= 0) continue;
+         if(SP_EntNum(e) == passEntityNum) continue;
+         if(p[0]<e->absmin[0]||p[0]>e->absmax[0]||p[1]<e->absmin[1]||p[1]>e->absmax[1]||
+@@ -524,8 +668,8 @@
+ }
+ static int  W_EntitiesInBox( const vec3_t mins, const vec3_t maxs, gentity_t **list, int maxcount ){
+     int n=0;
+-    for(int i=0;i<g_numLinked && n<maxcount;i++){
+-        gentity_t *e=g_linked[i];
++    for( linkWalk_t w( mins, maxs ); n<maxcount && w.next(); ){
++        gentity_t *e=g_linked[w.at];
+         if(e->absmin[0]>maxs[0]||e->absmax[0]<mins[0]) continue;
+         if(e->absmin[1]>maxs[1]||e->absmax[1]<mins[1]) continue;
+         if(e->absmin[2]>maxs[2]||e->absmax[2]<mins[2]) continue;
+@@ -631,7 +775,10 @@
+     (void)n;
+     g_svCmdSeq++;
+     va_list a; va_start(a,fmt);
+-    vsnprintf( g_svCmds[g_svCmdSeq & (SC_RING-1)], sizeof(g_svCmds[0]), fmt, a );
++    char text[1024];
++    vsnprintf( text, sizeof(text), fmt, a );
++    char **slot = &g_svCmds[g_svCmdSeq & (SC_RING-1)];
++    free( *slot ); *slot = strdup( text );
+     va_end(a);
+ #ifdef EF_COOP
+     g_svCmdFor[g_svCmdSeq & (SC_RING-1)] = (signed char)SP_CoopCmdTarget( n );
+@@ -639,7 +786,7 @@
+ }
+ static void  I_SetCS( int n, const char *s ){
+     if(n>=0&&n<CS_MAX){
+-        strncpy(g_configstrings[n], s?s:"", 1023); g_configstrings[n][1023]=0;
++        CS_Set(n, s);
+         // Mid-game change (CS_MUSIC, objectives, items, CS_MESSAGE...): push a `cs` server command
+         // so the cgame updates incrementally (cg_servercmds.cpp `cs` handler). Only AFTER the client
+         // is active — at level init the game sets many configstrings that the initial gamestate
+@@ -892,7 +1039,7 @@
+     // H3: g_linked[] holds raw gentity_t* into the module we just dlclose'd. Leaving them dangling is a
+     // use-after-free waiting for one missing g_spActive gate. The next spawn resets g_numLinked anyway;
+     // zero them now so nothing can walk a freed pointer in between.
+-    g_numLinked = 0; memset(g_linked, 0, sizeof(g_linked));
++    SP_LinkClear(); memset(g_linked, 0, sizeof(g_linked));
+ }
+ 
+ extern "C" qboolean SP_LoadGame( const char *solib ){
+@@ -947,6 +1094,7 @@
+     // e.g. tutorial scripts/target_scriptrunner failing to spawn). Reuses the loaded libefgame.so.
+     // The prior module (if any) was already dlclose'd+reloaded by SP_LoadGame (always called before
+     // SP_SpawnServer), so all game/cgame globals are freshly OS-zeroed — no in-place teardown needed.
++    g_transMap[0] = 0;   // a change that ended in an error would block every later one ("already pending")
+     char bsp[256]; snprintf(bsp,sizeof(bsp),"maps/%s.bsp", mapname);
+     // C1 (unbounded-leak fix): retail SV_SpawnServer reclaims the permanent hunk + collision map on EVERY
+     // spawn (Hunk_Clear+CM_ClearMap). The Route-b New-Game path (SP_LoadGame->SP_SpawnServer->SP_StartClient)
+@@ -965,9 +1113,12 @@
+         Hunk_Clear();             // reclaim models/world/backEndData now the GPU side is down
+         CM_ClearMap();            // reset cm.name so CM_LoadMap actually reloads
+     }
++    S_ForgetSounds();
+     int checksum=0;
+     blog("SP_SpawnServer: CM_LoadMap(%s)\n", bsp);
++    ef_load_phase( "the old map" );
+     CM_LoadMap( bsp, qfalse, &checksum );
++    ef_load_phase( "collision" );
+     char *entstring = CM_EntityString();
+     blog("SP_SpawnServer: %d inline models, entity string %d bytes\n",
+                CM_NumInlineModels(), entstring?(int)strlen(entstring):0);
+@@ -979,7 +1130,7 @@
+     // exactly like retail. The +1000ms offset is uniform across the snapshot ring / g_snapBaseTime / cg.time
+     // clamps (all relative), so the 20Hz cadence + interpolation are preserved. New-Game-scoped: a LOAD /
+     // transition takes g_levelTime from the save (SP_LoadGameFile/SP_FinishTransition), unaffected.
+-    g_numLinked = 0; g_levelTime = 1000;
++    SP_LinkClear(); g_levelTime = 1000;
+     memset(g_entPortalOpen, 0, sizeof(g_entPortalOpen));  // New Game: CM (re)loaded -> all areaportals start sealed
+     SP_DropLoadPortals();                                 // a stale, never-applied load's portal state
+     Cvar_Set( "cl_paused", "0" );   // EF1 SP 1:1: retail SV_SpawnServer unpauses every spawn (sv_init.c:464)
+@@ -988,7 +1139,7 @@
+     memset(g_entClip, 0, sizeof(g_entClip)); g_svCmdSeq = 0; g_snapNum = 1; g_cmdNum = 1;
+     // Reset the snapshot ring + cadence accumulator so no stale snap from the previous map is served
+     // (a stale high-numbered snap would spuriously trip the cgame's CG_RestartLevel / replay old events).
+-    memset(g_snapHist, 0, sizeof(g_snapHist)); g_snapBaseTime = 0; g_simResidual = 0;
++    SP_SnapClear(); g_snapBaseTime = 0; g_simResidual = 0;
+     strncpy(g_curMap, mapname, sizeof(g_curMap)-1); g_curMap[sizeof(g_curMap)-1]=0;
+     // Per-map clear of the configstring table (retail SV_SpawnServer memsets the whole table each spawn).
+     // g_configstrings lives in libmain and is NOT zeroed by the per-map libefgame dlclose, so without this it
+@@ -996,14 +1147,15 @@
+     // dataCount climbs toward MAX_GAMESTATE_CHARS (observed 3133->6656 over borg2->holodeck->voy1). ge->Init
+     // below re-registers THIS map's models/sounds fresh. (The LOAD path never comes through SP_SpawnServer —
+     // SP_LoadGameFile restores the saved table instead; the transition path clears in SP_FinishTransition.)
+-    memset(g_configstrings, 0, sizeof(g_configstrings));
++    CS_Clear();
+     // Populate CS_SERVERINFO so the cgame builds cgs.mapname = "maps/<map>.bsp" (cg_servercmds.cpp:25)
+     // — needed for the renderer world load (Route b) AND the cgame levelshot / mission-info text.
+-    snprintf(g_configstrings[CS_SERVERINFO], sizeof(g_configstrings[0]), "\\mapname\\%s\\sv_maxclients\\1", mapname);
++    CS_Set(CS_SERVERINFO, SP_Va("\\mapname\\%s\\sv_maxclients\\1", mapname));
+     if(!ge){ bwarn("no game loaded\n"); return qfalse; }
+     ge->Init( mapname, "", checksum, entstring, g_levelTime, Regress_Active() ? Regress_Seed() : Sys_Milliseconds(), Sys_Milliseconds(),
+               (SavedGameJustLoaded_e)0, qfalse );
+     blog("SP_SpawnServer: ge->Init done. num_entities=%d linked=%d\n", ge->num_entities, g_numLinked);
++    ef_load_phase( "the game" );
+ #ifdef EF_COOP
+     g_coopLevelId++;
+     g_coopApplied = 0; g_coopCmdSeen = 0;
+@@ -1182,7 +1334,7 @@
+     float yaw = SHORT2ANGLE( g_lastcmd.angles[YAW] + ps->delta_angles[YAW] );
+     if( !VR_Move_SPWant( yaw, want ) ) return;
+     // the game holds the player in cutscenes, when dead, frozen or noclipping: no body move
+-    int canMove = ps->pm_type == PM_NORMAL && ps->stats[STAT_HEALTH] > 0 &&
++    int canMove = ps->pm_type == PM_NORMAL && ps->stats[0] > 0 &&
+                   !Cvar_VariableIntegerValue( "cg_cameraActive" );
+     if( canMove ) SP_VR_StepMove( p0, ps, want, got );
+     VR_Move_SPMoved( want, got, canMove );
+@@ -1220,7 +1372,7 @@
+ #endif
+ 
+ static void BuildSnapshot(void){
+-    memset(&g_snap, 0, sizeof(g_snap));
++    memset(&g_snap, 0, offsetof( snapshot_t, entities ));
+     g_snap.serverTime = g_levelTime;
+     g_snap.serverCommandSequence = g_svCmdSeq;   // tell the cgame how many server commands exist
+     g_snap.cmdNum = g_cmdNum;   // cmd this snapshot reflects. Retail SV stamps it; if left 0, cg_predict.cpp:413
+@@ -1251,16 +1403,17 @@
+         if(e->svFlags & SVF_NOCLIENT) continue;   // mirror SV_BuildClientSnapshot: don't ship server-only
+                                                   // entities; frees slots in the 256 cap so visible movers
+                                                   // on dense maps (e.g. borg1 ~561 ents) aren't dropped.
+-        g_snap.entities[n] = e->s;
+-        if( i != 0 && e->s.loopSound && !SP_EntInView( &view, e ) ){
+-            g_snap.entities[n].loopSound = 0;   // out of view: no loop (see SP_EntInView)
+-        }
+-        n++;
++        // out of view: no loop (see SP_EntInView)
++        SP_SnapEntity( &g_snap.entities[n++], &e->s, i, ( i != 0 && e->s.loopSound && !SP_EntInView( &view, e ) ) ? qtrue : qfalse );
+     }
+     g_snap.numEntities = n;
+     // Publish this snapshot under its number into the ring (retail CL_ParseSnapshot:
+     // cl.snapshots[messageNum & PACKET_MASK]). g_snapNum is the number being built NOW.
+-    g_snapHist[g_snapNum & (SNAP_RING-1)] = g_snap;
++    {
++        snapshot_t **at = &g_snapHist[g_snapNum & (SNAP_RING-1)];
++        if( !*at || (*at)->numEntities < n ) { free( *at ); *at = (snapshot_t*)malloc( SNAP_SIZE( n ) ); }
++        memcpy( *at, &g_snap, SNAP_SIZE( n ) );
++    }
+     if(g_snapNum == 1) g_snapBaseTime = g_snap.serverTime;   // floor for the cgame's trailing cg.time
+     g_snapNum++;
+ }
+@@ -1345,7 +1498,7 @@
+     int  subWaves[AS_MAX_SUBWAVES];
+     int  nextWave;                   // Sys_Milliseconds of a general set's next one-shot
+ };
+-static as_set_t s_asSets[AS_MAX_SETS];
++static as_set_t *s_asSets[AS_MAX_SETS];
+ static int      s_asNumSets = 0;
+ static bool     s_asParsed = false;
+ static char     s_asPrecache[AS_MAX_PRECACHE][64];
+@@ -1394,7 +1547,7 @@
+ }
+ static as_set_t* AS_Lookup(const char* name, int type){
+     for(int i=0;i<s_asNumSets;i++)
+-        if(s_asSets[i].type==type && !AS_stricmp(s_asSets[i].name, name)) return &s_asSets[i];
++        if(s_asSets[i]->type==type && !AS_stricmp(s_asSets[i]->name, name)) return s_asSets[i];
+     return NULL;
+ }
+ static void AS_Register(as_set_t* s){
+@@ -1458,7 +1611,8 @@
+             if(!setName[0] || !AS_stricmp(setName,"{")) continue;
+             if(AS_Lookup(setName, type)){ bwarn("AS_ParseSets: ^3Duplicate ambient set \"%s\"\n", setName); continue; }
+             if(s_asNumSets >= AS_MAX_SETS){ bwarn("AS_ParseSets: ^3Too many ambient sets, \"%s\" skipped\n", setName); continue; }
+-            s = &s_asSets[s_asNumSets++];
++            if( !s_asSets[s_asNumSets] ) s_asSets[s_asNumSets] = (as_set_t*)malloc( sizeof( as_set_t ) );
++            s = s_asSets[s_asNumSets++];
+             memset(s, 0, sizeof(*s));
+             AS_strcpy(s->name, setName, sizeof(s->name));
+             s->type=type; s->tbwMin=10; s->tbwMax=25; s->volMin=255; s->volMax=255; s->radius=250;
+@@ -1493,7 +1647,7 @@
+     FS_FreeFile(buf);
+     for(int i=0;i<s_asNumPrecache;i++)                   // the sets this map names
+         for(int j=0;j<s_asNumSets;j++)
+-            if(!AS_stricmp(s_asSets[j].name, s_asPrecache[i])) AS_Register(&s_asSets[j]);
++            if(!AS_stricmp(s_asSets[j]->name, s_asPrecache[i])) AS_Register(s_asSets[j]);
+     blog("AS_ParseFile: Parsed %d ambient set(s), %d named by the map\n", s_asNumSets, s_asNumPrecache);
+     s_asNumPrecache = 0;
+ }
+@@ -1652,7 +1806,12 @@
+     case CG_ARGC:          return Cmd_Argc();
+     case CG_ARGV:          { char*b=(char*)P(1); int sz=(int)A(2); const char*v=Cmd_Argv((int)A(0)); if(sz>0){strncpy(b,v,sz-1);b[sz-1]=0;} } return 0;
+     case CG_ARGS:          Cmd_ArgsBuffer((char*)P(0),(int)A(1)); return 0;
+-    case CG_FS_FOPENFILE:  return FS_FOpenFileByMode((const char*)P(0),(fileHandle_t*)P(1),(fsMode_t)A(2));
++    case CG_FS_FOPENFILE: {
++        const int64_t from = ef_us();
++        const int r = FS_FOpenFileByMode((const char*)P(0),(fileHandle_t*)P(1),(fsMode_t)A(2));
++        ef_load_part_add( 4, from );
++        return r;
++    }
+     case CG_FS_READ:       return FS_Read(P(0),(int)A(1),(fileHandle_t)A(2));
+     case CG_FS_WRITE:      return FS_Write(P(0),(int)A(1),(fileHandle_t)A(2));
+     case CG_FS_FCLOSEFILE: FS_FCloseFile((fileHandle_t)A(0)); return 0;
+@@ -1706,7 +1865,7 @@
+     case CG_GETCURRENTSNAPSHOTNUMBER: {
+         int latest = g_snapNum - 1;
+         *(int*)P(0) = latest;
+-        *(int*)P(1) = (latest >= 1) ? g_snapHist[latest & (SNAP_RING-1)].serverTime : g_levelTime;
++        *(int*)P(1) = (latest >= 1) ? g_snapHist[latest & (SNAP_RING-1)]->serverTime : g_levelTime;
+         return 0;
+     }
+     // Retail CL_GetSnapshot(num,out): return the ring slot for THAT number; qfalse if too old / future /
+@@ -1716,7 +1875,9 @@
+         int num    = (int)A(0);
+         int latest = g_snapNum - 1;
+         if( num < 1 || num > latest || (latest - num) >= SNAP_RING ) return qfalse;
+-        *(snapshot_t*)P(1) = g_snapHist[num & (SNAP_RING-1)];
++        const snapshot_t *from = g_snapHist[num & (SNAP_RING-1)];
++        if( !from ) return qfalse;
++        memcpy( P(1), from, SNAP_SIZE( from->numEntities ) );
+         return qtrue;
+     }
+     case CG_GETSERVERCOMMAND: {
+@@ -1742,15 +1903,16 @@
+     case CG_SETUSERCMDVALUE: g_weaponSelect=(int)A(0); CL_SetUserCmdValue((int)A(0), VMF(1)); return 0;
+     case CG_MEMORY_REMAINING: return 0x4000000;
+     // renderer -> real HM renderer via SPR_* wrappers
+-    case CG_R_REGISTERMODEL:      return SPR_RegisterModel((const char*)P(0));
+-    case CG_R_REGISTERSKIN:       return SPR_RegisterSkin((const char*)P(0));
+-    case CG_R_REGISTERSHADER:     return SPR_RegisterShader((const char*)P(0));
+-    case CG_R_REGISTERSHADERNOMIP:return SPR_RegisterShaderNoMip((const char*)P(0));
++    case CG_R_REGISTERMODEL:      return ef_load_part( 0, SPR_RegisterModel, (const char*)P(0) );
++    case CG_R_REGISTERSKIN:       return ef_load_part( 1, SPR_RegisterSkin, (const char*)P(0) );
++    case CG_R_REGISTERSHADER:     return ef_load_part( 2, SPR_RegisterShader, (const char*)P(0) );
++    case CG_R_REGISTERSHADERNOMIP:return ef_load_part( 2, SPR_RegisterShaderNoMip, (const char*)P(0) );
+     case CG_R_LOADWORLDMAP: {  // Route b: SP loads world; legacy: SPR_LoadWorld no-ops (HM spmap already did)
+         const char* wm = (const char*)P(0);
+         char fb[128];
+         if( !wm || !wm[0] || !strcmp(wm,"maps/.bsp") ){ snprintf(fb,sizeof(fb),"maps/%s.bsp", g_curMap); wm = fb; }  // cgame mapname empty -> use bridge's
+-        SPR_LoadWorld(wm); blog("CG_R_LOADWORLDMAP %s\n", wm);
++        ef_load_phase( "sounds" );
++        SPR_LoadWorld(wm); ef_load_phase( "the world" ); blog("CG_R_LOADWORLDMAP %s\n", wm);
+         return 0;
+     }
+     case CG_R_CLEARSCENE:         SPR_ClearScene(); return 0;
+@@ -1763,7 +1925,7 @@
+     case CG_R_MODELBOUNDS:        SPR_ModelBounds((int)A(0),(float*)P(1),(float*)P(2)); return 0;
+     case CG_R_LERPTAG:            return SPR_LerpTag(P(0),(int)A(1),(int)A(2),(int)A(3),VMF(4),(const char*)P(5));
+     case CG_R_GETLIGHTING:        SPR_GetLighting((const float*)P(0),(float*)P(1),(float*)P(2),(float*)P(3)); return 0;
+-    case CG_S_REGISTERSOUND:      return SPR_S_RegisterSound((const char*)P(0));
++    case CG_S_REGISTERSOUND:      return ef_load_part( 3, SPR_S_RegisterSound, (const char*)P(0) );
+     case CG_S_STARTSOUND: {
+         int sEnt=(int)A(1), sChan=(int)A(2), sSfx=(int)A(3);
+         SPR_S_StartSound((const float*)P(0), sEnt, sChan, sSfx);
+@@ -1798,7 +1960,7 @@
+         // RGBA texture and blits it fullscreen, opaque, vertically flipped. The cgame passes (0, vidHeight,
+         // vidWidth, -vidHeight): the negative height makes RB_StretchPic flip our bottom-up 'SHOT' upright (the
+         // exact path the save menu uses for its thumbnail). g_loadShot is populated on load (SP_LoadGameFile).
+-        if( g_loadShotValid )
++        if( g_loadShot )
+             SPR_DrawStretchRaw((int)VMF(0),(int)VMF(1),(int)VMF(2),(int)VMF(3), 256, 256, g_loadShot);
+         return 0;
+     default: return 0;
+@@ -1812,7 +1974,6 @@
+ 
+ // ---- level transitions (Phase 3): borg1->borg2, turbolift/hub. G_ChangeMap emits maptransition/
+ // loadtransition; the player's gclient/objectives/ICARUS vars carry via a WriteLevel/ReadLevel save. ----
+-static char g_transMap[64] = {0}, g_transSpawn[64] = {0};
+ static int  g_transHub = 0;
+ // Retail derives the SavedGameJustLoaded flag as (GAME_chunk != 0) + 1: a normal user save writes
+ // GAME=0 -> eFULL on load; a forward maptransition autosave writes GAME!=0 -> eAUTO on load (eAUTO is
+@@ -1847,6 +2008,9 @@
+     // script-driven changelevel, or a `load` racing a `maptransition`) would silently overwrite g_transMap and
+     // drop the first -> wrong-map desync. Ignore the overlapping request; the first transition still completes.
+     if( g_transMap[0] ){ bwarn("SP_MapTransition: '%s' already pending -> ignoring overlapping '%s'\n", g_transMap, map); return; }
++    // voy4 and tour/deck08 name two maps for the way to the brig: "brig", which is not in the game, and "_brig".
++    { char bsp[MAX_QPATH]; snprintf(bsp,sizeof(bsp),"maps/%s.bsp",map);
++      if( FS_ReadFile(bsp,NULL)<=0 ){ bwarn("SP_MapTransition: no map '%s' -> ignored\n", map); return; } }
+     SP_BeginLoad(map);
+     blog("SP_MapTransition: -> %s (spawn '%s' hub %d)\n", map, spawn?spawn:"", isHub);
+     if(SG_OpenWrite(TRANS_SAV)){ ge->WriteLevel(qfalse); SG_Close(); }   // snapshot carried state
+@@ -1864,11 +2028,12 @@
+ // Called by the 'efsptrans' command after spmap has loaded the new world. Tears down the old SP
+ // level (reusing the loaded libefgame.so), re-inits on the new map with the carried state.
+ extern "C" qboolean SP_FinishTransition(void){
++    ef_load_phase(NULL);
+     if(!g_transMap[0]){ bwarn("SP_FinishTransition: no pending map (g_transMap empty) -> abort\n"); return qfalse; }
+     // P1-2: silence in-flight one-shots + background music BEFORE the libefgame reload so they don't bleed
+     // across the transition. Looping sounds self-heal on the new cgame's first frame (S_ClearLoopingSounds),
+     // but one-shots/music have no such reset; without this a VO line or ambient cue carries into the next map.
+-    { extern void S_StopAllSounds(void); S_StopAllSounds(); }
++    S_ForgetSounds();
+     // COLD LOAD: if the game module isn't loaded yet, load it now. This happens when a save is loaded
+     // straight from the boot main menu with no New Game first — the autoexec no longer auto-loads a map,
+     // so libefgame.so was never dlopen'd. Previously ge==NULL made this bail silently, then
+@@ -1881,7 +2046,7 @@
+     blog("SP_FinishTransition: %s spawn=%s\n", g_transMap, g_transSpawn);
+     g_spActive = 0;
+     memset(g_entClip, 0, sizeof(g_entClip)); g_svCmdSeq = 0; g_snapNum = 1; g_cmdNum = 1;   // bridge statics
+-    memset(g_snapHist, 0, sizeof(g_snapHist)); g_snapBaseTime = 0; g_simResidual = 0;        // ring + cadence
++    SP_SnapClear(); g_snapBaseTime = 0; g_simResidual = 0;        // ring + cadence
+ 
+     // EF1 SP 1:1: retail clears the permanent hunk + collision map on EVERY spawn in SV_SpawnServer
+     // (sv_init.c:419-422 — Hunk_Clear() then CM_ClearMap(), before CM_LoadMap). The SP bridge runs the
+@@ -1903,17 +2068,17 @@
+     Hunk_Clear();             // reclaim the permanent hunk (models/world/backEndData) now that the GPU side is torn down
+     CM_ClearMap();
+     char bsp[256]; snprintf(bsp,sizeof(bsp),"maps/%s.bsp", g_transMap);
+-    int checksum=0; CM_LoadMap(bsp, qfalse, &checksum);
++    int checksum=0; ef_load_phase("the old map"); CM_LoadMap(bsp, qfalse, &checksum); ef_load_phase("collision");
+     // Forward transition (no save-table restore): clear the configstring table fresh like retail's per-map
+     // spawn, so the new map's model/sound indices are deterministic and the table doesn't grow unbounded across
+     // transitions. A LOAD (g_transGameFlag==0) must NOT clear here — SP_LoadGameFile already restored the saved
+     // table into g_configstrings (clearing it would drop the restore and reintroduce the index mismatch).
+     if( g_transGameFlag != 0 ){
+-        memset(g_configstrings, 0, sizeof(g_configstrings));
++        CS_Clear();
+     }
+-    snprintf(g_configstrings[CS_SERVERINFO], sizeof(g_configstrings[0]), "\\mapname\\%s\\sv_maxclients\\1", g_transMap);  // cgame mapname for Route-b world load + info
++    CS_Set(CS_SERVERINFO, SP_Va("\\mapname\\%s\\sv_maxclients\\1", g_transMap));  // cgame mapname for Route-b world load + info
+     char* entstring = CM_EntityString();
+-    g_numLinked = 0;
++    SP_LinkClear();
+     memset(g_entPortalOpen, 0, sizeof(g_entPortalOpen));  // CM reloaded this map -> all areaportals start sealed
+     // eAUTO for forward transitions (so ClientSpawn restores the carried loadout); eFULL for a normal
+     // user save-load (unchanged behavior). Mirrors retail SV_ReadGame's just-loaded flag = (GAME!=0)+1.
+@@ -2023,10 +2188,7 @@
+           // (don't recompute — ReadLevel already restored them; this is just g_linked membership).
+           if(e->s.solid != SOLID_BMODEL && !(e->contents & 0x40000000)) continue;
+           e->linked = qtrue;
+-          { qboolean present=qfalse; int li;
+-            for(li=0; li<g_numLinked; li++){ if(g_linked[li]==e){ present=qtrue; break; } }
+-            if(!present && g_numLinked<SP_MAX_ENT){ g_linked[g_numLinked++]=e; relinked++; }
+-          }
++          { const int before = g_numLinked; SP_LinkBox( e ); relinked += g_numLinked - before; }
+       }
+       blog("SP_FinishTransition: re-linked %d brush/trigger entities after ReadLevel (g_numLinked=%d)\n", relinked, g_numLinked);
+     }
+@@ -2042,7 +2204,8 @@
+     SPR_InitRenderer();                 // R_Init (the GPU teardown half, SPR_ShutdownRenderer, already ran ABOVE
+                                         // before Hunk_Clear). Clears tr.worldMapLoaded so the new world loads
+                                         // (fixes "redundantly load world map" on Load Game / level transition).
+-    SP_VmMain(CG_INIT, 0,0,0);           // new cgame (re-registers media + CG_R_LOADWORLDMAP)
++    ef_load_phase("the game");
++    SP_VmMain(CG_INIT, 0,0,0); ef_load_phase("models, pictures");   // new cgame (re-registers media + CG_R_LOADWORLDMAP)
+     g_spActive = 1;
+     s_worldResident = qtrue;            // C1: a world now occupies the hunk/GPU -> a later New Game must reclaim
+     // EF1 SP 1:1: retail SV_SpawnServer always unpauses on spawn ("make sure we are not paused",
+@@ -2114,6 +2277,7 @@
+ //    On load the level respawns FRESH from the BSP (the spent opening script_runner re-fires -> the cinematic
+ //    re-locks the player) and the loadout is restored via Player_RestoreFromPrevLevel from the carry cvars.
+ static void SP_SaveGameInternal(const char* name, qboolean bEAUTO){
++    const int64_t started = ef_us();
+     if(!ge || !g_spActive || !name || !name[0]){ bwarn("save: not in a game\n"); return; }
+ #ifdef EF_VR
+     VR_Wheel_Reset( "save" );
+@@ -2141,14 +2305,14 @@
+     }
+     if( isAuto ) g_pendingAutosave = 0;   // writing an autosave now satisfies any pending deferral
+     if(!SG_OpenWrite("saves/current.sav")){ bwarn("save: open failed\n"); return; }
+-    static unsigned char shot[256*256*4];      // SHOT thumbnail: 256x256 RGBA, bottom-up (retail 0x40000-byte chunk)
++    static unsigned short shot[SP_SHOT_W*SP_SHOT_H];                // SHOT thumbnail (retail: 256x256 RGBA, 0x40000 bytes)
+     char comm[128], mpcm[1024]; int zero=0, tnow=g_levelTime;
+     memset(comm,0,sizeof(comm)); memset(mpcm,0,sizeof(mpcm));
+     // EFSP: embed a real screenshot. SPR_GetSaveThumb copies the latest framebuffer capture (armed ~1x/sec on
+     // un-paused gameplay frames in SP_DrawFrame, so it's the clean 3D+HUD with NO menu overlay — the ESC/Save
+     // menu pauses, freezing further captures, so the last clean game frame is what a manual save embeds).
+     // Falls back to black if nothing has been captured yet (e.g. a save before the first gameplay frame).
+-    if( !SPR_GetSaveThumb(shot) ) memset(shot,0,sizeof(shot));
++    if( !SPR_GetSaveThumb(shot, !s_spWasPaused) ) memset(shot,0,sizeof(shot));
+     // COMM (128) = the save comment the Load/Save menu parses (ui_game.cpp:617-643, iSG_COMMENT_SIZE):
+     //   [0..62] description, [64..71] time, [73..82] date, [84..] map name. Each null-terminated.
+     {
+@@ -2171,7 +2335,7 @@
+         for(i=0;i<43 && g_curMap[i];i++) comm[84+i]=g_curMap[i];
+     }
+     snprintf(mpcm,sizeof(mpcm),"%s", g_curMap);
+-    I_Append('COMM', comm, 128); I_Append('SHOT', shot, 256*256*4); I_Append('MPCM', mpcm, 1024);
++    I_Append('COMM', comm, 128); I_Append('SHOT', shot, sizeof(shot)); I_Append('MPCM', mpcm, 1024);
+     // CVCN: persist the savegame cvars so a load restores the exact save-time state, byte-matching retail.
+     // RETAIL FILTER IS CVAR_USERINFO (bit 0x2), NOT CVAR_ARCHIVE: retail SV_WriteGame walks the
+     // cvar registry and writes a 'CVCN' count then ('CVAR' name)+('VALU' value) pairs ONLY for cvars whose
+@@ -2247,7 +2411,7 @@
+         SP_ComPrintf()( S_COLOR_RED "Couldn't save the game to %s\n", to );
+         return;
+     }
+-    binfo("save: wrote %s (map %s, t=%d, %s)\n", to, g_curMap, tnow, bEAUTO ? "eAUTO" : "eFULL");
++    binfo("save: wrote %s (map %s, t=%d, %s) in %d ms\n", to, g_curMap, tnow, bEAUTO ? "eAUTO" : "eFULL", (int)( ( ef_us() - started ) / 1000 ));
+ #ifdef EF_COOP
+     if( g_coopRep ) SP_CoopWriteSideFile( name );
+ #endif
+@@ -2281,6 +2445,29 @@
+     blog("SP_WriteEntryAutosave: wrote eAUTO level-entry autosave for %s\n", g_curMap);
+ }
+ 
++// For the test run: where the player is, "" without a mission.
++extern "C" const char *SP_PlayerLine( void ){
++    static char line[160];
++    if( !ge || !g_spActive ) return "";
++    const playerState_t *ps = &g_snap.ps;
++    snprintf( line, sizeof(line), "%s at %.0f %.0f %.0f, yaw %.0f, health %d, armour %d, weapon %d of %x with ammo %d %d, time %d", g_curMap, ps->origin[0], ps->origin[1],
++        ps->origin[2], ps->viewangles[1], ps->stats[0], ps->stats[3], ps->weapon, ps->stats[2], ps->ammo[1], ps->ammo[2], g_levelTime );
++    return line;
++}
++
++extern "C" void SP_ShotToRGBA( unsigned char *rgba ){
++    static unsigned short from[SP_SHOT_W*SP_SHOT_H];
++    memcpy( from, rgba, sizeof(from) );
++    for( int y=0; y<256; y++ ){
++        const unsigned short *row = from + ( ( 255 - y ) * SP_SHOT_H >> 8 ) * SP_SHOT_W;
++        for( int x=0; x<256; x++, rgba += 4 ){
++            const unsigned c = row[x * SP_SHOT_W >> 8];
++            rgba[0] = c >> 8 & 0xf8; rgba[1] = c >> 3 & 0xfc; rgba[2] = c << 3 & 0xf8; rgba[3] = 255;
++        }
++    }
++}
++
++extern "C" qboolean SP_SaveFits(const char* name);   // sp_ui_bridge.cpp
+ extern "C" void SP_LoadGameFile(const char* name){
+     if(!name || !name[0]) return;
+ #ifdef EF_COOP
+@@ -2289,13 +2476,15 @@
+     // P1-1: don't clobber an already-pending load/transition (consume-once g_transMap). A load requested while
+     // another is mid-flight would overwrite the pending map + reuse __trans.sav -> wrong-map desync.
+     if( g_transMap[0] ){ bwarn("SP_LoadGameFile: '%s' already pending -> ignoring overlapping load '%s'\n", g_transMap, name); return; }
++    if( !SP_SaveFits( name ) ){ SP_ComPrintf()( "There is no saved game \"%s\" of this version.\n", name ); return; }
+     char path[96]; snprintf(path,sizeof(path),"saves/%s.sav", name);
+     if(!SG_OpenRead(path)){ bwarn("load: open failed %s\n", path); return; }
+ #ifdef EF_COOP
+     SP_CoopReadSideFile( name );
+ #endif
+     SP_NoteLoad( name );
+-    static unsigned char shot[256*256*4];
++    SP_DropLoadShot(); g_loadShot = (unsigned char*)calloc( 1, 256*256*4 ); unsigned char *shot = g_loadShot;
++    if( !shot ) return;
+     char comm[128], mpcm[1024]; int ncvc=0, game=0, tnow=0, timr=0, cscn=0;
+     // EFSP 4:3: cg_forceAspect is a DISPLAY preference (the video-menu Aspect toggle), not gameplay state. The
+     // CVCN bag below restores EVERY saved CVAR_ARCHIVE cvar verbatim (retail SV_ReadGame — left byte-identical),
+@@ -2304,11 +2493,10 @@
+     // load never changes what's on screen (matches "persist unless manually changed"). cg_forceAspect doesn't
+     // exist in retail saves anyway, so this is purely a port display-layer guard around an unmodified save read.
+     char aspectPref[16]; aspectPref[0]=0; Cvar_VariableStringBuffer("cg_forceAspect", aspectPref, sizeof(aspectPref));
+-    I_ReadSG('COMM', comm,128,0); I_ReadSG('SHOT', shot,256*256*4,0); I_ReadSG('MPCM', mpcm,1024,0);
++    I_ReadSG('COMM', comm,128,0); if( I_ReadSG('SHOT', shot,0,0) == SP_SHOT_W*SP_SHOT_H*2 ) SP_ShotToRGBA( shot ); I_ReadSG('MPCM', mpcm,1024,0);
+     // EF1 SP 1:1 load-from-save background: stash the save's screenshot so the loading screen can blit it behind
+     // the LCARS bar (CG_DrawInformation's eFULL branch -> CG_R_DRAWSCREENSHOT). Retail's engine likewise copies
+     // the 'SHOT' chunk into its persistent draw buffer on every load. Bottom-up 256x256 RGBA; drawn flipped.
+-    memcpy(g_loadShot, shot, sizeof(g_loadShot)); g_loadShotValid = 1;
+     I_ReadSG('CVCN', &ncvc,4,0);                              // M-1: retail's archived-cvar count FourCC (was 'NCVC')
+ #ifndef CVAR_NONEXISTENT
+ #define CVAR_NONEXISTENT 0x80000000   // engine Cvar_Flags() sentinel; absent from the 2000-era game q_shared.h
+@@ -2379,11 +2567,11 @@
+     // Restoring here (before SP_FinishTransition's ge->Init) makes G_ModelIndex re-find the saved indices, so
+     // the fresh spawn, the ReadLevel'd entities, and the cgame gamestate all agree. cscn==0 (pre-fix saves)
+     // simply clears -> those legacy saves can't be recovered (the table was never written), but new saves are.
+-    for(int i=0;i<CS_MAX;i++) g_configstrings[i][0]=0;
++    CS_Clear();
+     for(int i=0;i<cscn;i++){
+         int idx=-1; char dat[1024]; dat[0]=0;
+         I_ReadSG('CSIN',&idx,4,0);
+-        if(idx>=0 && idx<CS_MAX){ I_ReadSG('CSDA', g_configstrings[idx], 0, 0); g_configstrings[idx][sizeof(g_configstrings[0])-1]=0; }
++        if(idx>=0 && idx<CS_MAX){ I_ReadSG('CSDA', dat, 0, 0); dat[sizeof(dat)-1]=0; CS_Set(idx, dat); }
+         else                     I_ReadSG('CSDA', dat, 0, 0);   // out-of-range index: consume the chunk + discard
+     }
+     // s_sgFile stays OPEN here, positioned at the WriteLevel game chunks -> SP_FinishTransition ReadLevels it.
+@@ -2452,6 +2640,7 @@
+     blog("SP_StartClient: first snapshot numEntities=%d ps.origin=(%.0f %.0f %.0f) ps.weapon=%d\n",
+          g_snap.numEntities, g_snap.ps.origin[0], g_snap.ps.origin[1], g_snap.ps.origin[2], g_snap.ps.weapon);
+     blog("SP_StartClient: cgame CG_INIT...\n");
++    ef_load_phase( "first ticks" );
+     // Do NOT call SPR_BeginRegistration()/CL_InitRenderer here. On the fresh New-Game path there is no prior
+     // cgame to CG_SHUTDOWN first, so an extra R_Init re-registers all renderer media WITHOUT releasing the
+     // previous descriptor sets -> the Vulkan descriptor pool (vk.storage.descriptor) is exhausted on the
+@@ -2459,6 +2648,7 @@
+     // *repeated* load of the SAME map, which is now prevented at the source by the SP_MapWrap_f debounce.
+     // (SP_FinishTransition resets safely because it CG_SHUTDOWNs the prior cgame first, freeing those sets.)
+     SP_VmMain(CG_INIT, 0, 0, 0);
++    ef_load_phase( "models, pictures" );
+     blog("SP_StartClient: CG_INIT returned OK\n");
+     g_spActive = 1;
+     SP_EndLoad();   // SP cgame is live now -> SP_DrawFrame owns the screen; stop the load screen
+@@ -3031,7 +3221,12 @@
+     if( changed && p0 && p0->client ) ge->ClientUserinfoChanged( 0 );
+ }
+ 
++extern "C" void SPUI_Idle(void);
++extern "C" void SP_DrawSceneHint(void);
++extern "C" int SP_IsLoading(void);
+ extern "C" void SP_DrawFrame(int serverTime, int stereo){
++    SPUI_Idle();
++    if( g_loadShot && !SP_IsLoading() ) SP_DropLoadShot();
+     (void)serverTime;
+     static int fc=0; if(fc<3){ blog("SP_DrawFrame #%d stereo=%d levelTime=%d numEnt=%d\n", fc, stereo, g_levelTime, g_snap.numEntities); } fc++;
+ 
+@@ -3152,11 +3347,24 @@
+     if( g_simResidual > SP_SV_FRAMEMSEC * maxTicks )   // hitch cap: bound catch-up, no spiral
+         g_simResidual = SP_SV_FRAMEMSEC * maxTicks;
+     int simStart = Sys_Milliseconds();
++    const int firstCmd = g_cmdNum;
+ #ifdef EF_COOP
+     int coopSkipFrames = 0;
+ #endif
+     SP_CheckPlayerLook();
++    static cvar_t *longTicks;
++    if( !longTicks ) longTicks = Cvar_Get( "sp_longticks", "1", 0 );
+     while( g_simResidual >= SP_SV_FRAMEMSEC ) {
++        // Two ticks are due for one picture: one of 100 ms. The player still moves in steps of 50, the picture still trails
++        // the newest snapshot by 50, and scripted scenes keep their timing of 50.
++        if( longTicks && longTicks->integer && !skipping && g_simResidual >= 2 * SP_SV_FRAMEMSEC && ge->GameAllowedToSaveHere() ){
++            g_simResidual -= SP_SV_FRAMEMSEC;
++            g_levelTime   += SP_SV_FRAMEMSEC;
++            g_cmdNum++;
++            g_lastcmd.serverTime = g_levelTime;
++            ge->ClientThink(0, &g_lastcmd);
++            ge->HalfTick( g_levelTime );
++        }
+         g_simResidual -= SP_SV_FRAMEMSEC;
+         g_levelTime   += SP_SV_FRAMEMSEC;
+         g_cmdNum++;
+@@ -3172,7 +3380,8 @@
+         // dialog wait finished at once, so the line was lost for good.
+         if( skipping ) s_spSoundsBlocked = Cvar_VariableIntegerValue("skippingCinematic") ? 1 : 0;
+         SP_GameRunFrame();
+-        BuildSnapshot();
++        // While a scene is skipped nobody sees the snapshots: only the newest is built, below
++        if( !skipping ) BuildSnapshot();
+ #ifdef EF_VR
+         VR_Move_SPRecord( g_levelTime, g_snap.ps.origin, g_snap.ps.viewheight );
+ #endif
+@@ -3189,6 +3398,13 @@
+             if( Sys_Milliseconds() - simStart >= SP_SKIP_BUDGET_MS ) break;
+         }
+     }
++    if( skipping && g_cmdNum != firstCmd ){
++        // Two, a tick apart: the picture after a skip has something to move between
++        g_levelTime -= SP_SV_FRAMEMSEC;
++        BuildSnapshot();
++        g_levelTime += SP_SV_FRAMEMSEC;
++        BuildSnapshot();
++    }
+ 
+ #ifdef EF_COOP
+     if( coopSkipFrames ) SP_CoopHostFrame();
+@@ -3224,5 +3440,7 @@
+     if( skipNow ){
+         SP_DrawSkipProgress();
+         S_ClearLoopingSounds(qtrue);
++    } else {
++        SP_DrawSceneHint();
+     }
+ }
+diff -Nur orig/sp/sp_integration.c cut/sp/sp_integration.c
+--- orig/sp/sp_integration.c
++++ cut/sp/sp_integration.c
+@@ -227,8 +227,10 @@
+ static int       g_spLoading = 0;
+ static char      g_spLoadMap[64] = {0};
+ 
++static int s_sceneFrom, s_sceneSeen, s_sceneClick;  // for the line about skipping a scene, at the end of this file; milliseconds, 0: none
+ void SP_BeginLoad(const char* map){
+     g_spLoading = 1;
++    s_sceneFrom = s_sceneClick = 0;
+     Q_strncpyz(g_spLoadMap, map ? map : "", sizeof(g_spLoadMap));
+ }
+ // The stock client clears the notify lines once cgame init is done (CL_InitCGame, cl_cgame.c);
+@@ -248,12 +250,20 @@
+ // torn down mid-load, so uivm==NULL/SPUI inactive would otherwise suppress all drawing).
+ static int g_spLoadPumping = 0;
+ int  SP_LoadPumping(void){ return g_spLoadPumping; }
++#include "../efcode/qcommon/ef_card.h"
+ void SP_PumpLoadScreen(void){
+     extern void SCR_UpdateScreen(void);
+     if( !g_spLoading ) return;          // only ever paint inside an active load window
++    // The cgame asks for one at every file, and a full screen costs the badge 45 ms: three a second are enough for a bar.
++    static int64_t last;
++    const int64_t from = ef_us();
++    if( from - last < 330000 ) return;
+     g_spLoadPumping = 1;
+     SCR_UpdateScreen();
+     g_spLoadPumping = 0;
++    last = ef_us();
++    ef_picture_us += last - from;
++    ef_pictures++;
+ }
+ 
+ // ---- EF1 SP save-thumbnail clean capture ----
+@@ -277,9 +287,11 @@
+     Com_Printf("[skipnotify]spmap: loading SP game module + map '%s'\n", map);
+     // Recovery on every failure path: otherwise SP_BeginLoad left g_spLoading=1 and the engine sits on the
+     // levelshot forever (the watchdog can't see a stuck loading screen). SP_AbortToMenu clears it + menu.
++    ef_load_phase(NULL);
+     if(!SP_LoadGame("libefgame.so")){ Com_Printf("spmap: failed to load libefgame.so\n"); SP_AbortToMenu(); return; }
+     if(!SP_SpawnServer(map)){ Com_Printf("spmap: SpawnServer failed\n"); SP_AbortToMenu(); return; }
+     if(!SP_StartClient()){ Com_Printf("spmap: StartClient failed\n"); SP_AbortToMenu(); return; }
++    ef_load_phase("the save");
+     if( Cvar_VariableIntegerValue("sp_dropHM") ) SP_DropHM_Activate();   // no HM connect drove clc.state; SP owns it
+     Com_Printf("[skipnotify]spmap: SP map '%s' loaded — switching to SP render mode\n", map);
+ }
+@@ -390,6 +402,8 @@
+     Cmd_AddCommand("loadtransition", SP_LoadTransition_f);  // hub/turbolift change
+     Cmd_AddCommand("efsptrans",      SP_FinishTrans_f);     // internal: finish a transition reload
+     Cmd_AddCommand("use",            SP_Use_f);             // turbolift / trigger interaction
++    Cmd_AddCommand("npc",            SP_Use_f);             // "npc spawn <type>", for tests
++    Cmd_AddCommand("runscript",      SP_Use_f);             // "runscript <who> <script>", for tests
+     Cmd_RemoveCommand("save"); Cmd_AddCommand("save", SP_Save_f);   // user save (retail-byte-compatible)
+     Cmd_RemoveCommand("load"); Cmd_AddCommand("load", SP_Load_f);   // user load
+     Cmd_RemoveCommand("wipe"); Cmd_AddCommand("wipe", SP_Wipe_f);   // delete a save (UI delete button -> "wipe <name>")
+@@ -596,8 +610,10 @@
+     if(re.DrawStretchRaw) re.DrawStretchRaw(x,y,w,h,cols,rows,(const byte*)data,0,qtrue);
+ }
+ // EFSP savegame thumbnail: arm/fetch the renderer's framebuffer capture (256x256x4 RGBA, bottom-up).
+-void SPR_RequestSaveThumb(void){ if(re.RequestSaveThumb) re.RequestSaveThumb(); }
+-int  SPR_GetSaveThumb(unsigned char* dst){ return (re.GetSaveThumb && re.GetSaveThumb((byte*)dst)) ? 1 : 0; }
++// badge: 100x60 pixels of 16 bits, 12,000 bytes of a save instead of 262,144 (SP_ShotToRGBA makes the menu's picture of it).
++#include "softgl.h"
++void SPR_RequestSaveThumb(void){ sgl_thumb_arm(); }
++int  SPR_GetSaveThumb(unsigned short* dst, int now){ return sgl_thumb(dst, now != 0); }
+ void SPR_ScissorPic(float x,float y,float w,float h,float s1,float t1,float s2,float t2,int hShader){
+     // HM renderer has no ScissorPic; draw unclipped (UI clipping is cosmetic for menus).
+     if(re.DrawStretchPic) re.DrawStretchPic(x,y,w,h,s1,t1,s2,t2,(qhandle_t)hShader);
+@@ -618,3 +634,69 @@
+ }
+ int  SPUI_GetClientState(void){ return (int)clc.state; }
+ void SPUI_GetConfigString(int index, char* buf, int size){ if(buf && size>0) buf[0]=0; }  // stub: menus don't need configstrings
++
++// ---- A scene can be skipped: a line that says how, and a way to do it with the mouse alone ----
++// "+button2" (F, and down on the pad's cross) skips at once, as in the original: in play these keys do nothing else. The mouse's
++// button also fires, so one click must not end a story: it takes a second click within two seconds, and clicks in the first
++// second and a half of a scene don't count, as they may still be meant for the fight before it.
++#define SCENE_HINT_MS  7000
++#define SCENE_DEAF_MS  1500
++#define SCENE_AGAIN_MS 2000
++#define SCENE_GAP_MS   3000   // the camera goes off for a moment between two shots of one conversation
++extern qboolean SP_GameAllowedToSaveHere( void );   // no camera is on
++extern int      SP_IsActive( void );
++extern void     SCR_DrawStringExt( int x, int y, float size, const char *string, float *setColor, qboolean forceColor, qboolean noColorEscape );
++
++static qboolean SP_SceneOn( void ){ return SP_IsActive() && !SP_GameAllowedToSaveHere(); }
++
++// CL_KeyDownEvent, with no menu up: qtrue if the key was for the scene.
++qboolean SP_SceneKey( int key, int repeats ){
++    int now = Sys_Milliseconds();
++    if( key != K_MOUSE1 || !SP_SceneOn() ) return qfalse;
++    if( repeats > 1 || Cvar_VariableIntegerValue( "skippingCinematic" ) ) return qtrue;
++    if( !s_sceneFrom || now - s_sceneFrom < SCENE_DEAF_MS ) return qtrue;
++    if( s_sceneClick && now - s_sceneClick <= SCENE_AGAIN_MS ){
++        s_sceneClick = 0;
++        Cvar_Set( "skippingCinematic", "1" );   // what the game does for +button2 (g_active.cpp); it ends the skip too
++        Cvar_Set( "timescale", "100" );
++    } else {
++        s_sceneClick = now;
++    }
++    return qtrue;
++}
++
++// The names of the keys for skipping, as they are bound now: "F, pad down"
++static void SP_SkipKeys( char *out, int size ){
++    int k, pad;
++    out[0] = 0;
++    for( pad = 0; pad < 2; pad++ )
++        for( k = 0; k < MAX_KEYS; k++ ){
++            const char *b = Key_GetBinding( k ), *n;
++            if( !b || Q_stricmp( b, "+button2" ) ) continue;
++            n = Key_KeynumToString( k );
++            if( !Q_stricmpn( n, "PAD0_", 5 ) != pad ) continue;
++            if( pad ){ n += 5; if( !Q_stricmpn( n, "DPAD_", 5 ) ) n += 5; }
++            Q_strcat( out, size, va( "%s%s%s", out[0] ? ", " : "", pad ? "pad " : "", n ) );
++            break;
++        }
++    Q_strupr( out );
++}
++
++// SP_DrawFrame, over each picture that shows a scene
++void SP_DrawSceneHint( void ){
++    int now = Sys_Milliseconds(), w;
++    char keys[64], line[128];
++    float dark[4] = { 0, 0, 0, 0.7f };
++    float gold[4] = { 1.00f, 0.75f, 0.35f, 1.0f };
++    if( !SP_SceneOn() ) return;
++    if( !s_sceneFrom || now - s_sceneSeen > SCENE_GAP_MS ){ s_sceneFrom = now ? now : 1; s_sceneClick = 0; }
++    s_sceneSeen = now;
++    if( s_sceneClick && now - s_sceneClick <= SCENE_AGAIN_MS ) Q_strncpyz( line, "Click again to skip", sizeof( line ) );
++    else if( now - s_sceneFrom < SCENE_HINT_MS ){
++        SP_SkipKeys( keys, sizeof( keys ) );
++        Com_sprintf( line, sizeof( line ), "Skip: %s%sclick twice", keys, keys[0] ? ", or " : "" );
++    } else return;
++    w = (int)strlen( line ) * 16;
++    SCR_FillRect( 320 - w / 2 - 8, 44, w + 16, 26, dark );
++    SCR_DrawStringExt( 320 - w / 2, 49, 16, line, gold, qtrue, qtrue );
++}
+diff -Nur orig/sp/sp_render.h cut/sp/sp_render.h
+--- orig/sp/sp_render.h
++++ cut/sp/sp_render.h
+@@ -27,7 +27,10 @@
+ int   SPR_MarkFragments(int numPoints, const void* points, const float* projection, int maxPoints, float* pointBuffer, int maxFragments, void* fragmentBuffer);  // decals
+ void  SPR_DrawStretchRaw(int x, int y, int w, int h, int cols, int rows, const unsigned char* data);  // UI savegame thumbnails
+ void  SPR_RequestSaveThumb(void);                 // EFSP: arm a 256x256 framebuffer capture for the save 'SHOT' chunk
+-int   SPR_GetSaveThumb(unsigned char* dst);       // EFSP: copy latest 256x256x4 RGBA thumbnail; 0 if none yet
++int   SPR_GetSaveThumb(unsigned short* dst, int now);   // badge: SP_SHOT_W x SP_SHOT_H of RGB565; the armed picture, or the last one
++#define SP_SHOT_W 100
++#define SP_SHOT_H 60
++void  SP_ShotToRGBA(unsigned char* rgba);         // the same bytes at the start of a 256x256x4 buffer become the bottom-up picture
+ void  SPR_ScissorPic(float x, float y, float w, float h, float s1, float t1, float s2, float t2, int hShader);  // UI clip (falls back to stretch)
+ void  SPR_GetVidSize(int* w, int* h);  // engine's real surface size
+ void  SPR_GetLatestCmd(int* angles, signed char* fwd, signed char* side, signed char* up, int* buttons);
+diff -Nur orig/sp/sp_ui_bridge.cpp cut/sp/sp_ui_bridge.cpp
+--- orig/sp/sp_ui_bridge.cpp
++++ cut/sp/sp_ui_bridge.cpp
+@@ -130,10 +130,15 @@
+         FS_Read(&cks,4,f);
+         memset(out, 0, iSG_COMMENT_SIZE);
+         if(FS_Read(out, n, f)==n) ok = qtrue;
++        // badge: a save of the PC game, or of an app from before the small picture, has other structures in it and cannot be
++        // loaded. The size of its picture tells, and it stays out of the list.
++        unsigned magic=0;
++        if( FS_Read(&magic,4,f)!=4 || FS_Read(&id,4,f)!=4 || FS_Read(&len,4,f)!=4 || id!='SHOT' || len!=SP_SHOT_W*SP_SHOT_H*2 ) ok = qfalse;
+     }
+     FS_FCloseFile(f);
+     return ok;
+ }
++extern "C" qboolean SP_SaveFits(const char* name){ char c[iSG_COMMENT_SIZE]; return SP_UI_ReadSaveComment(name, c); }
+ // Scan saves/<name>.sav for a specific chunk id and copy its data into out (clamped to outMax).
+ // Framing matches sp_bridge.cpp I_Append: [id:4][len:4][cksum:4][data:len][magic:4]. Non-matching chunks
+ // are read-and-discarded (no FS_Seek dependency) so this also works for retail-ordered saves; the SHOT
+@@ -166,7 +171,11 @@
+ static void     UII_PrecacheScreenshot(void){}
+ // Read the 256x256x4 RGBA SHOT thumbnail from saves/<p>.sav into the UI's screenShotBuf (the menu draws it
+ // with negative height, flipping the bottom-up capture upright). qfalse -> the UI blacks the preview pane.
+-static qboolean UII_SG_GetSaveImage(const char* p,void* a){ return SP_UI_ReadSaveChunk(p, 'SHOT', a, 256*256*4); }
++static qboolean UII_SG_GetSaveImage(const char* p,void* a){
++    if( !SP_UI_ReadSaveChunk(p, 'SHOT', a, 256*256*4) ) return qfalse;
++    SP_ShotToRGBA( (unsigned char*)a );
++    return qtrue;
++}
+ static void*    UII_SG_GetSaveGameComment(const char* p){
+     static char comment[iSG_COMMENT_SIZE];
+     if(SP_UI_ReadSaveComment(p, comment)) return comment;
+@@ -222,32 +231,44 @@
+     g_uii.Milliseconds=Com_Milliseconds;
+ }
+ 
+-extern "C" int SPUI_Load(void){
+-    if(g_uiActive) return 1;
++// The module has 1.4 MB of tables, so it is in memory only while a menu is up: SPUI_Load() says that it can come,
++// SPUI_Need() loads it for a menu, SPUI_Idle() lets it go when the game runs again.
++static int SPUI_Need(void){
++    if(!g_uiActive) return 0;
++    if(g_uilib) return 1;
++    const int t0 = Com_Milliseconds();
+     g_uilib = SP_ModuleLoad(SP_ModulePath("libefui.so"), 1);
+     if(!g_uilib){ uwarn("dlopen libefui.so failed: %s", SP_ModuleError()); return 0; }
+     GetUIAPI_t getapi = (GetUIAPI_t)SP_ModuleSym(g_uilib, "GetUIAPI");
+     if(!getapi) getapi = (GetUIAPI_t)SP_ModuleSym(g_uilib, "_Z8GetUIAPIv");   // C++-mangled fallback
+     if(!getapi){ uwarn("GetUIAPI symbol not found: %s", SP_ModuleError()); return 0; }
+     g_ux = getapi();
+-    if(!g_ux || !g_ux->UI_Init){ uwarn("GetUIAPI returned null/!UI_Init"); return 0; }
++    if(!g_ux || !g_ux->UI_Init){ uwarn("GetUIAPI returned null/!UI_Init"); g_ux = 0; return 0; }
+     SPUI_FillImport();
+     g_ux->UI_Init(UI_API_VERSION, &g_uii);
+-    g_uiActive = 1;
+-    ulog("SP UI loaded (UI_API_VERSION=%d)", UI_API_VERSION);
++    printf("[ui] loaded in %d ms\n", Com_Milliseconds() - t0);
+     return 1;
+ }
+-extern "C" void SPUI_Shutdown(void){ if(g_uiActive && g_ux && g_ux->UI_Shutdown) g_ux->UI_Shutdown(); g_uiActive=0; }
++static void SPUI_Drop(void){
++    if(!g_uilib) return;
++    if(g_ux && g_ux->UI_Shutdown) g_ux->UI_Shutdown();
++    SP_ModuleUnload(g_uilib);
++    g_uilib = 0; g_ux = 0;
++    printf("[ui] unloaded\n");
++}
++extern "C" int SPUI_Load(void){ g_uiActive = 1; return 1; }
++extern "C" void SPUI_Shutdown(void){ SPUI_Drop(); g_uiActive=0; }
++extern "C" void SPUI_Idle(void){ if(!(Key_GetCatcher() & 2 /* KEYCATCH_UI */)) SPUI_Drop(); }
+ extern "C" int  SPUI_IsActive(void){ return g_uiActive; }
+-extern "C" void SPUI_Refresh(int t){ if(g_uiActive && g_ux->UI_Refresh) g_ux->UI_Refresh(t); }
+-extern "C" void SPUI_KeyEvent(int key,int down){ if(g_uiActive && down && g_ux->UI_KeyEvent) g_ux->UI_KeyEvent(key); }
+-extern "C" void SPUI_MouseEvent(int dx,int dy){ if(g_uiActive && g_ux->UI_MouseEvent) g_ux->UI_MouseEvent(dx,dy); }
++extern "C" void SPUI_Refresh(int t){ if(g_ux && g_ux->UI_Refresh) g_ux->UI_Refresh(t); }
++extern "C" void SPUI_KeyEvent(int key,int down){ if(g_ux && down && g_ux->UI_KeyEvent) g_ux->UI_KeyEvent(key); }
++extern "C" void SPUI_MouseEvent(int dx,int dy){ if(g_ux && g_ux->UI_MouseEvent) g_ux->UI_MouseEvent(dx,dy); }
+ extern "C" int  SPUI_IsFullscreen(void){
+-    if(!g_uiActive || !g_ux->UI_GetActiveMenu) return 0;
++    if(!g_ux || !g_ux->UI_GetActiveMenu) return 0;
+     // name MUST be NULL: UI_GetActiveMenu does strcpy(*menuname,"unknown") when a menu is up,
+     // so a non-NULL char* slot -> strcpy(NULL,...) -> SIGSEGV. The real engine passes NULL here.
+     qboolean fs=qfalse; g_ux->UI_GetActiveMenu(NULL,&fs); return fs?1:0;
+ }
+-extern "C" void SPUI_SetActiveMenu(const char* name){ if(g_uiActive && g_ux->UI_SetActiveMenu){ ulog("SetActiveMenu(%s)", name?name:"NULL"); g_ux->UI_SetActiveMenu(name, ""); } }
+-extern "C" int  SPUI_ConsoleCommand(void){ return (g_uiActive && g_ux->UI_ConsoleCommand) ? g_ux->UI_ConsoleCommand() : 0; }
+-extern "C" void SPUI_DrawConnect(const char* sv,const char* upd){ if(g_uiActive && g_ux->UI_DrawConnect) g_ux->UI_DrawConnect(sv,upd); }
++extern "C" void SPUI_SetActiveMenu(const char* name){ if((name ? SPUI_Need() : g_ux != 0) && g_ux->UI_SetActiveMenu){ ulog("SetActiveMenu(%s)", name?name:"NULL"); g_ux->UI_SetActiveMenu(name, ""); } }
++extern "C" int  SPUI_ConsoleCommand(void){ return (g_ux && g_ux->UI_ConsoleCommand) ? g_ux->UI_ConsoleCommand() : 0; }
++extern "C" void SPUI_DrawConnect(const char* sv,const char* upd){ if(g_ux && g_ux->UI_DrawConnect) g_ux->UI_DrawConnect(sv,upd); }

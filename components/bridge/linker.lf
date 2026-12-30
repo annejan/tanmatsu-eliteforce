@@ -1,0 +1,14 @@
+# SPDX-FileCopyrightText: 2026 Anne Jan Brouwer
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# Its zeroed arrays go to PSRAM.
+[scheme:ef_bridge_bss]
+entries:
+    bss -> extern_ram
+    common -> extern_ram
+
+[mapping:bridge]
+archive: libbridge.a
+entries:
+    if ESP_ALLOW_BSS_SEG_EXTERNAL_MEMORY = y:
+        * (ef_bridge_bss)

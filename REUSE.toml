@@ -1,0 +1,57 @@
+version = 1
+
+# Files with a header of their own say their licence themselves; this file covers the rest. When more than one entry matches, the last one counts.
+# upstream/ (the engine and Raven's code) and the game's data are not in this repository. port-kit is another repository.
+
+[[annotations]]
+path = "**"
+precedence = "closest"
+SPDX-FileCopyrightText = "2026 Anne Jan Brouwer"
+SPDX-License-Identifier = "GPL-2.0-or-later"
+
+# Changes to the engine and its bridge: https://github.com/marinohardin/AwayTeamEF, https://github.com/elliotttate/ioef-sp
+[[annotations]]
+path = "patches/**"
+precedence = "override"
+SPDX-FileCopyrightText = ["1999-2005 Id Software, Inc.", "the authors of ioquake3, lilium-voyager, VoyagerSP-Android, AwayTeamEF and ioef-sp", "2026 Anne Jan Brouwer"]
+SPDX-License-Identifier = "GPL-2.0-or-later"
+
+# Changes to Raven's game code, and nothing else of it. Not open source: raven/README.md.
+[[annotations]]
+path = "raven/game.patch"
+precedence = "override"
+SPDX-FileCopyrightText = ["Raven Software, Inc.", "2026 Anne Jan Brouwer"]
+SPDX-License-Identifier = "LicenseRef-Raven-Limited-Use"
+
+# The agreement itself, unchanged
+[[annotations]]
+path = "raven/LICENSE.txt"
+precedence = "override"
+SPDX-FileCopyrightText = "Raven Software, Inc."
+SPDX-License-Identifier = "LicenseRef-Raven-Limited-Use"
+
+[[annotations]]
+path = "components/modules/order.txt"
+precedence = "override"
+SPDX-FileCopyrightText = "2026 Anne Jan Brouwer"
+SPDX-License-Identifier = "MIT"
+
+# SDL 2's headers
+[[annotations]]
+path = "components/softgl/sdl/**"
+precedence = "override"
+SPDX-FileCopyrightText = "1997-2025 Sam Lantinga"
+SPDX-License-Identifier = "Zlib"
+
+[[annotations]]
+path = "components/softgl/sdl/SDL_opengles2_khrplatform.h"
+precedence = "override"
+SPDX-FileCopyrightText = "2008-2018 The Khronos Group Inc."
+SPDX-License-Identifier = "MIT"
+
+# font8x8 is public domain: https://github.com/dhepper/font8x8
+[[annotations]]
+path = "main/font/font8x8.c"
+precedence = "override"
+SPDX-FileCopyrightText = "Daniel Hepper, Marcel Sondaar, International Business Machines (public domain)"
+SPDX-License-Identifier = "Unlicense"

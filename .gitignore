@@ -1,0 +1,16 @@
+upstream/
+build*/
+gamedata/
+run/
+logs/
+*.o
+*.ppm
+managed_components/
+sdkconfig_*
+sdkconfig.old
+.IDF_PATH
+.IDF_TOOLS_PATH
+upstream.part/
+dist/
+out/
+__pycache__/

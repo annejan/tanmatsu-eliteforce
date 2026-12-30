@@ -1,0 +1,45 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Anne Jan Brouwer
+ * SPDX-License-Identifier: MIT
+ *
+ * One module as one image, to run at __module_area, the app's area for it (link_module.py gives the address). Code,
+ * constants, variables with a start value, zeroed variables: the order that module_head.h describes.
+ * After tanmatsu-descent3's plugin.ld.
+ */
+EXTERN(ef_module_head)
+SECTIONS
+{
+    . = __module_area;
+    __module_start = .;
+    .text : {
+        KEEP(*(.ef_module_head))
+        . = ALIGN(128);
+@ORDER@
+        *(.text .text.* .gnu.linkonce.t.*)
+    }
+    .rodata : ALIGN(16) {
+        *(.rodata .rodata.* .gnu.linkonce.r.* .srodata .srodata.*)
+    }
+    .init_array : ALIGN(4) {
+        __module_ctors = .;
+        KEEP(*(SORT_BY_INIT_PRIORITY(.init_array.*) SORT_BY_INIT_PRIORITY(.ctors.*)))
+        KEEP(*(.init_array .ctors))
+        __module_ctors_end = .;
+    }
+    /* In a cache line and a sector of its own: it is read from the card again before each mission. */
+    .data : ALIGN(512) {
+        __module_data = .;
+        *(.data .data.* .gnu.linkonce.d.* .sdata .sdata.* .sdata2 .sdata2.* .gnu.linkonce.s.*)
+        . = ALIGN(128);
+        __module_file_end = .;
+    }
+    .bss (NOLOAD) : ALIGN(128) {
+        *(.bss .bss.* .sbss .sbss.* .gnu.linkonce.b.* .gnu.linkonce.sb.* COMMON)
+        . = ALIGN(16);
+    }
+    __module_end = .;
+    ASSERT(__module_end <= __module_area_end, "The module does not fit in its area: make it bigger in components/engine/CMakeLists.txt")
+
+    /* Nothing throws: the code is built without exceptions. */
+    /DISCARD/ : { *(.eh_frame .eh_frame_hdr .gcc_except_table .gcc_except_table.* .comment .note .note.* .fini_array .fini_array.*) }
+}

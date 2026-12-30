@@ -1,0 +1,524 @@
+diff -NrU0 efgame/src/cgame/cg_draw.cpp cut_efgame/src/cgame/cg_draw.cpp
+--- efgame/src/cgame/cg_draw.cpp
++++ cut_efgame/src/cgame/cg_draw.cpp
+@@ -10,0 +11 @@
++#if 0	// not in this port: overbounce_prediction
+@@ -11,0 +13 @@
++#endif
+@@ -2412,0 +2415 @@
++#if 0	// not in this port: overbounce_prediction
+@@ -2455,0 +2459 @@
++#endif
+@@ -2568,0 +2573 @@
++#if 0	// not in this port: overbounce_prediction
+@@ -2572,0 +2578 @@
++#endif
+diff -NrU0 efgame/src/cgame/cg_ents.cpp cut_efgame/src/cgame/cg_ents.cpp
+--- efgame/src/cgame/cg_ents.cpp
++++ cut_efgame/src/cgame/cg_ents.cpp
+@@ -1413,0 +1414 @@
++	cg_entities[ ps->clientNum ].currentVersion = 0;
+diff -NrU0 efgame/src/cgame/cg_local.h cut_efgame/src/cgame/cg_local.h
+--- efgame/src/cgame/cg_local.h
++++ cut_efgame/src/cgame/cg_local.h
+@@ -156,2 +156,2 @@
+-	entityState_t	currentState;	// from cg.frame
+-	entityState_t	nextState;		// from cg.nextFrame, if available
++	unsigned		currentVersion;	// of currentState as it came (snapEntity_t), 0: the cgame wrote to it
++	unsigned		nextVersion;	// of nextState
+@@ -159,0 +160,2 @@
++	entityState_t	currentState;	// from cg.frame
++	entityState_t	nextState;		// from cg.nextFrame, if available
+diff -NrU0 efgame/src/cgame/cg_main.cpp cut_efgame/src/cgame/cg_main.cpp
+--- efgame/src/cgame/cg_main.cpp
++++ cut_efgame/src/cgame/cg_main.cpp
+@@ -7,0 +8 @@
++#if 0	// not in this port: overbounce_prediction
+@@ -8,0 +10 @@
++#endif
+@@ -1633,0 +1636 @@
++#if 0	// not in this port: overbounce_prediction
+@@ -1634,0 +1638 @@
++#endif
+diff -NrU0 efgame/src/cgame/cg_players.cpp cut_efgame/src/cgame/cg_players.cpp
+--- efgame/src/cgame/cg_players.cpp
++++ cut_efgame/src/cgame/cg_players.cpp
+@@ -27 +26,0 @@
+-extern animFileSet_t	knownAnimFileSets[MAX_ANIM_FILES];
+@@ -2036,0 +2036,21 @@
++
++// badge: the snapshot has every figure of the map, and most of them are not in the picture. True: a ball around this point
++// is outside of the view's cone.
++static qboolean CG_BallOutOfView( const vec3_t origin, float radius ) {
++	static float	fovX, fovY, sinX, cosX, sinY, cosY;
++	vec3_t			d;
++
++	if ( fovX != cg.refdef.fov_x || fovY != cg.refdef.fov_y ) {
++		fovX = cg.refdef.fov_x;
++		fovY = cg.refdef.fov_y;
++		sinX = sinf( DEG2RAD( fovX * 0.5f ) );
++		cosX = cosf( DEG2RAD( fovX * 0.5f ) );
++		sinY = sinf( DEG2RAD( fovY * 0.5f ) );
++		cosY = cosf( DEG2RAD( fovY * 0.5f ) );
++	}
++	VectorSubtract( origin, cg.refdef.vieworg, d );
++	const float f = DotProduct( d, cg.refdef.viewaxis[0] );
++	const float x = fabsf( DotProduct( d, cg.refdef.viewaxis[1] ) ), y = fabsf( DotProduct( d, cg.refdef.viewaxis[2] ) );
++	return ( x * cosX - f * sinX > radius || y * cosY - f * sinY > radius ) ? qtrue : qfalse;
++}
++
+@@ -2049,0 +2070,7 @@
++		return qfalse;
++	}
++
++	// badge: from 128 units below the figure up to it, and 23 to each side
++	VectorCopy( cent->lerpOrigin, end );
++	end[2] -= SHADOW_DISTANCE / 2;
++	if ( cg_shadows.integer == 1 && CG_BallOutOfView( end, 80 ) ) {
+diff -NrU0 efgame/src/cgame/cg_public.h cut_efgame/src/cgame/cg_public.h
+--- efgame/src/cgame/cg_public.h
++++ cut_efgame/src/cgame/cg_public.h
+@@ -21,0 +22,8 @@
++// An entity in a snapshot. The states themselves are the bridge's (BuildSnapshot): two for an entity, and a new one only
++// when it differs from the last. The version tells that without a look at the state; no two states share one.
++typedef struct {
++	int						number;
++	unsigned				version;
++	const entityState_t		*state;		// valid until the second snapshot after this one is built: copy it when the snapshot is read
++} snapEntity_t;
++
+@@ -39,3 +46,0 @@
+-	int				numEntities;			// all of the entities that need to be presented
+-	entityState_t	entities[MAX_ENTITIES_IN_SNAPSHOT];	// at the time of this snapshot
+-
+@@ -46,0 +52,5 @@
++
++	// the entities are the last member: the bridge copies only as many as there are
++	int				numEntities;			// all of the entities that need to be presented
++	snapEntity_t	entities[MAX_ENTITIES_IN_SNAPSHOT];	// at the time of this snapshot
++
+diff -NrU0 efgame/src/cgame/cg_snapshot.cpp cut_efgame/src/cgame/cg_snapshot.cpp
+--- efgame/src/cgame/cg_snapshot.cpp
++++ cut_efgame/src/cgame/cg_snapshot.cpp
+@@ -33 +32,0 @@
+-	cent->currentState = cent->nextState;
+@@ -34,0 +34,8 @@
++	if ( cent->currentVersion == cent->nextVersion && cent->interpolate ) {
++		cent->interpolate = qfalse;
++		return;		// the same state as before: its events have been looked at
++	}
++	if ( cent->currentVersion != cent->nextVersion ) {
++		cent->currentState = cent->nextState;
++		cent->currentVersion = cent->nextVersion;
++	}
+@@ -61 +68 @@
+-	entityState_t	*state;
++	snapEntity_t	*es;
+@@ -75,2 +82,2 @@
+-		state = &cg.snap->entities[ i ];
+-		cent = &cg_entities[ state->number ];
++		es = &cg.snap->entities[ i ];
++		cent = &cg_entities[ es->number ];
+@@ -78 +85,2 @@
+-		cent->currentState = *state;
++		cent->currentState = *es->state;
++		cent->currentVersion = es->version;
+@@ -153,2 +161,5 @@
+-void CG_SetEntityNextState( centity_t *cent, entityState_t *state ) {
+-	cent->nextState = *state;
++void CG_SetEntityNextState( centity_t *cent, const snapEntity_t *es ) {
++	if ( cent->nextVersion != es->version ) {
++		cent->nextState = *es->state;
++		cent->nextVersion = es->version;
++	}
+@@ -158 +169 @@
+-	if ( !cent->currentValid || ( ( cent->currentState.eFlags ^ state->eFlags ) & EF_TELEPORT_BIT )  ) {
++	if ( !cent->currentValid || ( cent->currentVersion != es->version && ( ( cent->currentState.eFlags ^ es->state->eFlags ) & EF_TELEPORT_BIT ) ) ) {
+@@ -175 +186 @@
+-	entityState_t		*es;
++	snapEntity_t		*es;
+diff -NrU0 efgame/src/game/AI_WarriorBot.cpp cut_efgame/src/game/AI_WarriorBot.cpp
+--- efgame/src/game/AI_WarriorBot.cpp
++++ cut_efgame/src/game/AI_WarriorBot.cpp
+@@ -88 +87,0 @@
+-extern animFileSet_t	knownAnimFileSets[MAX_ANIM_FILES];
+diff -NrU0 efgame/src/game/anims.h cut_efgame/src/game/anims.h
+--- efgame/src/game/anims.h
++++ cut_efgame/src/game/anims.h
+@@ -958 +958,3 @@
+-extern animFileSet_t	knownAnimFileSets[MAX_ANIM_FILES];
++// Memory for the sets in use only. The first look at a set makes it.
++struct animFileSets_t { animFileSet_t *at[MAX_ANIM_FILES]; animFileSet_t &operator[]( int i ) { return at[i] ? *at[i] : Make( i ); } animFileSet_t &Make( int i ); };
++extern animFileSets_t	knownAnimFileSets;
+diff -NrU0 efgame/src/game/bg_panimate.cpp cut_efgame/src/game/bg_panimate.cpp
+--- efgame/src/game/bg_panimate.cpp
++++ cut_efgame/src/game/bg_panimate.cpp
+@@ -17 +17,11 @@
+-animFileSet_t	knownAnimFileSets[MAX_ANIM_FILES];
++animFileSets_t	knownAnimFileSets;
++animFileSet_t &animFileSets_t::Make( int i )
++{
++	at[i] = (animFileSet_t *)calloc( 1, sizeof( animFileSet_t ) );
++	for ( int j = 0; j < MAX_ANIMATIONS; j++ ) {
++		at[i]->animations[j].frameLerp = 100;
++		at[i]->animations[j].initialLerp = 100;
++	}
++	return *at[i];
++}
++static struct animSetsEnd_t { ~animSetsEnd_t() { for ( int i = 0; i < MAX_ANIM_FILES; i++ ) free( knownAnimFileSets.at[i] ); } } animSetsEnd;
+diff -NrU0 efgame/src/game/bg_pmove.cpp cut_efgame/src/game/bg_pmove.cpp
+--- efgame/src/game/bg_pmove.cpp
++++ cut_efgame/src/game/bg_pmove.cpp
+@@ -14,0 +15 @@
++#if 0	// not in this port: overbounce_prediction
+@@ -15,0 +17 @@
++#endif
+@@ -2508,0 +2511 @@
++#if 0	// not in this port: overbounce_prediction
+@@ -2511,0 +2515 @@
++#endif
+diff -NrU0 efgame/src/game/g_client.cpp cut_efgame/src/game/g_client.cpp
+--- efgame/src/game/g_client.cpp
++++ cut_efgame/src/game/g_client.cpp
+@@ -229,0 +230,7 @@
++	// One change in tour/deck02 names a place that tour/deck01 does not have: the error threw the player out to the menu.
++	if ( level.spawntarget != NULL && level.spawntarget[0] && G_Find( NULL, FOFS(targetname), level.spawntarget ) == NULL )
++	{
++		gi.Printf( "No spawntarget %s: the map's own start\n", level.spawntarget );
++		level.spawntarget[0] = 0;
++	}
++
+diff -NrU0 efgame/src/game/g_main.cpp cut_efgame/src/game/g_main.cpp
+--- efgame/src/game/g_main.cpp
++++ cut_efgame/src/game/g_main.cpp
+@@ -385,0 +386 @@
++static void G_HalfTick( int levelTime );
+@@ -406,0 +408 @@
++	globals.HalfTick = G_HalfTick;
+@@ -519,0 +522,13 @@
++// Tanmatsu: when a picture takes 100 ms, the game runs one tick of 100 ms and not two of 50. What counts in ticks counts both.
++static int	halfFrom;		// level.time before the half tick, 0: none
++qboolean	longTick;	// in a tick of 100 ms
++static void G_HalfTick( int levelTime )
++{
++	halfFrom = level.time;
++	level.time = levelTime;
++}
++static qboolean G_ThinkDue( gentity_t *ent )
++{
++	return (qboolean)( ent->inuse && ent->nextthink > 0 && ent->nextthink <= level.time );
++}
++
+@@ -523,0 +539,18 @@
++	if ( longTick && !ent->NPC && ent->nextthink > 0 && ent->nextthink <= level.time - 50 )
++	{//was due in the first half
++		level.time -= 50;
++		if ( G_ThinkDue( ent ) )
++		{
++			ent->nextthink = 0;
++			if ( ent->e_ThinkFunc != thinkF_NULL )
++			{
++				GEntity_ThinkFunc( ent );
++			}
++		}
++		level.time += 50;
++		if ( !ent->inuse )
++		{
++			return;
++		}
++	}
++
+@@ -839 +872,3 @@
+-	level.previousTime = level.time;
++	level.previousTime = halfFrom ? halfFrom : level.time;
++	longTick = (qboolean)( halfFrom != 0 );
++	halfFrom = 0;
+@@ -904 +939 @@
+-					ent->s.frame++;
++					ent->s.frame += longTick ? 2 : 1;
+@@ -908,0 +944 @@
++					if ( longTick ) G_Animate( ent );
+@@ -914,0 +951 @@
++			if ( longTick ) G_AnimateBoltOns( ent );
+diff -NrU0 efgame/src/game/g_mem.cpp cut_efgame/src/game/g_mem.cpp
+--- efgame/src/game/g_mem.cpp
++++ cut_efgame/src/game/g_mem.cpp
+@@ -20 +20 @@
+-static char		memoryPool[POOLSIZE];
++static void *blocks;	// blocks from the heap, chained: the pool as large as what is used
+@@ -36,3 +36,11 @@
+-	p = &memoryPool[allocPoint];
+-
+-	allocPoint += ( size + 31 ) & ~31;
++	static char *at; static int left;
++	size = ( size + 15 ) & ~15;
++	if ( !blocks ) left = 0;
++	if ( size > left ) {
++		const int n = size > 16384 - 16 ? size + 16 : 16384;
++		void **b = (void **)gi.Malloc( n );
++		memset( b, 0, n );
++		*b = blocks, blocks = b, at = (char *)b + 16, left = n - 16;
++	}
++	p = at, at += size, left -= size;
++	allocPoint += size;
+@@ -43,0 +52 @@
++	while ( blocks ) { void *n = *(void **)blocks; gi.Free( blocks ); blocks = n; }
+@@ -50,0 +60,3 @@
++
++// The module goes with every map: its blocks go with it.
++static struct blocksEnd_t { ~blocksEnd_t() { while ( blocks ) { void *n = *(void **)blocks; gi.Free( blocks ); blocks = n; } } } blocksEnd;
+diff -NrU0 efgame/src/game/g_public.h cut_efgame/src/game/g_public.h
+--- efgame/src/game/g_public.h
++++ cut_efgame/src/game/g_public.h
+@@ -234,0 +235,2 @@
++	// Tanmatsu: the first half of a tick of 100 ms: only the time goes on, for the player's command in it
++	void		(*HalfTick)( int levelTime );
+diff -NrU0 efgame/src/game/g_shared.h cut_efgame/src/game/g_shared.h
+--- efgame/src/game/g_shared.h
++++ cut_efgame/src/game/g_shared.h
+@@ -468,0 +469,20 @@
++	// badge: what G_RunFrame reads of every entity, 20 times a second. Side by side these are one or two lines of the cache,
++	// in their old places below they were five. For this the order of the original engine is given up, and with it saved games
++	// of the PC version: a save is this struct as it is.
++	int			eventTime;			// events will be cleared EVENT_VALID_MSEC after set
++	qboolean	freeAfterEvent;
++	qboolean	unlinkAfterEvent;
++	int			next_roff_time;	
++	int			nextthink;//Used to determine if it's time to call e_ThinkFunc again
++	thinkFunc_t		e_ThinkFunc;//Called once every game frame for every ent
++	int			waypoint;			//Set once per frame, if you've moved, and if someone asks
++	int			lastWaypoint;		//To make sure you don't double-back
++	qboolean	loopAnim;
++	int		startFrame;
++	int		endFrame;
++	CSequencer		*sequencer;
++	CTaskManager	*taskManager;
++	int				taskID[NUM_TIDS];
++	gNPC_t		*NPC;//Only allocated if the entity becomes an NPC
++	char			*soundSet;	//Only used for local sets
++
+@@ -483,3 +502,0 @@
+-	int			eventTime;			// events will be cleared EVENT_VALID_MSEC after set
+-	qboolean	freeAfterEvent;
+-	qboolean	unlinkAfterEvent;
+@@ -512 +528,0 @@
+-	int			next_roff_time;	
+@@ -516,2 +531,0 @@
+-	int			nextthink;//Used to determine if it's time to call e_ThinkFunc again
+-	thinkFunc_t		e_ThinkFunc;//Called once every game frame for every ent
+@@ -574,2 +587,0 @@
+-	int			waypoint;			//Set once per frame, if you've moved, and if someone asks
+-	int			lastWaypoint;		//To make sure you don't double-back
+@@ -580,3 +591,0 @@
+-	qboolean	loopAnim;
+-	int		startFrame;
+-	int		endFrame;
+@@ -585,3 +593,0 @@
+-	CSequencer		*sequencer;
+-	CTaskManager	*taskManager;
+-	int				taskID[NUM_TIDS];
+@@ -595 +600,0 @@
+-	char			*soundSet;	//Only used for local sets
+@@ -612 +616,0 @@
+-	gNPC_t		*NPC;//Only allocated if the entity becomes an NPC
+diff -NrU0 efgame/src/game/g_squad.cpp cut_efgame/src/game/g_squad.cpp
+--- efgame/src/game/g_squad.cpp
++++ cut_efgame/src/game/g_squad.cpp
+@@ -16 +16,3 @@
+-squadRoute_t	squadRoutes[MAX_SQUAD_PATHS];
++squadRoute_t	*squadRoutes;
++typedef struct { int nextSquadPoint[MAX_WAYPOINTS_IN_PATH][MAX_WAYPOINTS_IN_PATH]; float cost[MAX_WAYPOINTS_IN_PATH][MAX_WAYPOINTS_IN_PATH]; } fileRoute_t;	// in the .sqd file
++#define FILE_ROUTES_SIZE ( MAX_SQUAD_PATHS * sizeof( fileRoute_t ) )
+@@ -307 +309 @@
+-				pSquadHeader->iSizeof_squadRoutes	== sizeof(squadRoutes)
++				pSquadHeader->iSizeof_squadRoutes	== FILE_ROUTES_SIZE
+@@ -317 +319 @@
+-				squadRoute_t*	pLoadedSquadRouteData	= (squadRoute_t*)	&pLoadedSquadPathData[num_squad_paths];
++				fileRoute_t*	pLoadedSquadRouteData	= (fileRoute_t*)	&pLoadedSquadPathData[num_squad_paths];
+@@ -320 +322,7 @@
+-				memcpy(squadRoutes,pLoadedSquadRouteData,	num_squad_paths * sizeof(squadRoute_t));
++				squadRoutes = num_squad_paths ? (squadRoute_t *)G_Alloc( num_squad_paths * sizeof( squadRoute_t ) ) : NULL;
++				for ( int r = 0; r < num_squad_paths; r++ ) {
++					for ( int a = 0; a < MAX_WAYPOINTS_IN_PATH; a++ ) for ( int b = 0; b < MAX_WAYPOINTS_IN_PATH; b++ ) {
++						squadRoutes[r].nextSquadPoint[a][b] = pLoadedSquadRouteData[r].nextSquadPoint[a][b];
++						squadRoutes[r].cost[a][b] = pLoadedSquadRouteData[r].cost[a][b];
++					}
++				}
+@@ -575,0 +584 @@
++		squadRoutes = num_squad_paths ? (squadRoute_t *)G_Alloc( num_squad_paths * sizeof( squadRoute_t ) ) : NULL;
+@@ -592 +601 @@
+-		#ifdef USE_PRECALCED_SQD_FILES
++		#if 0	// the paks have these files; the memory form is shorter
+diff -NrU0 efgame/src/game/g_squad.h cut_efgame/src/game/g_squad.h
+--- efgame/src/game/g_squad.h
++++ cut_efgame/src/game/g_squad.h
+@@ -131 +131 @@
+-	int		nextSquadPoint[MAX_WAYPOINTS_IN_PATH][MAX_WAYPOINTS_IN_PATH];
++	signed char	nextSquadPoint[MAX_WAYPOINTS_IN_PATH][MAX_WAYPOINTS_IN_PATH];
+@@ -146 +146 @@
+-extern	squadRoute_t	squadRoutes[MAX_SQUAD_PATHS];
++extern	squadRoute_t	*squadRoutes;	// num_squad_paths of them
+diff -NrU0 efgame/src/game/NPC.cpp cut_efgame/src/game/NPC.cpp
+--- efgame/src/game/NPC.cpp
++++ cut_efgame/src/game/NPC.cpp
+@@ -1804,0 +1805 @@
++		if ( !knownAnimFileSets.at[i] ) continue;	// a new set starts with these values
+diff -NrU0 efgame/src/game/NPC_formation.cpp cut_efgame/src/game/NPC_formation.cpp
+--- efgame/src/game/NPC_formation.cpp
++++ cut_efgame/src/game/NPC_formation.cpp
+@@ -1813,0 +1814,7 @@
++// No route with an index of -1: without a path yet, the first line of the array was read, or what lay before it.
++static qboolean NPC_SquadRoute( const gentity_t *self, int from, int to )
++{
++	return ( self->NPC->iSquadRouteIndex >= 0 && self->NPC->iSquadRouteIndex < num_squad_paths && from >= 0 && to >= 0
++		&& squadRoutes[self->NPC->iSquadRouteIndex].nextSquadPoint[from][to] != -1 ) ? qtrue : qfalse;
++}
++
+@@ -1873 +1880 @@
+-	else if(routes->nextSquadPoint[self->NPC->sPCurSegPoint1][self->NPC->sPDestSegPoint1] != -1)
++	else if(NPC_SquadRoute(self, self->NPC->sPCurSegPoint1, self->NPC->sPDestSegPoint1))
+@@ -1888 +1895 @@
+-	else if(routes->nextSquadPoint[self->NPC->sPCurSegPoint1][self->NPC->sPDestSegPoint2] != -1)
++	else if(NPC_SquadRoute(self, self->NPC->sPCurSegPoint1, self->NPC->sPDestSegPoint2))
+@@ -1903 +1910 @@
+-	else if(routes->nextSquadPoint[self->NPC->sPCurSegPoint2][self->NPC->sPDestSegPoint1] != -1)
++	else if(NPC_SquadRoute(self, self->NPC->sPCurSegPoint2, self->NPC->sPDestSegPoint1))
+@@ -1918 +1925 @@
+-	else if(routes->nextSquadPoint[self->NPC->sPCurSegPoint2][self->NPC->sPDestSegPoint2] != -1)
++	else if(NPC_SquadRoute(self, self->NPC->sPCurSegPoint2, self->NPC->sPDestSegPoint2))
+diff -NrU0 efgame/src/game/NPC_utils.cpp cut_efgame/src/game/NPC_utils.cpp
+--- efgame/src/game/NPC_utils.cpp
++++ cut_efgame/src/game/NPC_utils.cpp
+@@ -11,0 +12 @@
++extern qboolean	longTick;
+@@ -197 +198 @@
+-				decay *= 50.0f / 1000.0f;//msec
++				decay *= ( longTick ? 100.0f : 50.0f ) / 1000.0f;//msec
+@@ -233 +234 @@
+-				decay *= 50.0f / 1000.0f;//msec
++				decay *= ( longTick ? 100.0f : 50.0f ) / 1000.0f;//msec
+@@ -323 +324 @@
+-					decay *= 50.0 / 1000.0;//msec
++					decay *= ( longTick ? 100.0f : 50.0f ) / 1000.0f;//msec
+@@ -358 +359 @@
+-				decay *= 50.0 / 1000.0;//msec
++				decay *= ( longTick ? 100.0f : 50.0f ) / 1000.0f;//msec
+@@ -397 +398 @@
+-					decay *= 50.0 / 1000.0;//msec
++					decay *= ( longTick ? 100.0f : 50.0f ) / 1000.0f;//msec
+@@ -432 +433 @@
+-				decay *= 50.0 / 1000.0;//msec
++				decay *= ( longTick ? 100.0f : 50.0f ) / 1000.0f;//msec
+@@ -609 +610 @@
+-			decay *= 50.0f / 1000.0f;//msec
++			decay *= ( longTick ? 100.0f : 50.0f ) / 1000.0f;//msec
+@@ -650 +651 @@
+-			decay *= 50.0f / 1000.0f;//msec
++			decay *= ( longTick ? 100.0f : 50.0f ) / 1000.0f;//msec
+diff -NrU0 efgame/src/game/Q3_Interface.cpp cut_efgame/src/game/Q3_Interface.cpp
+--- efgame/src/game/Q3_Interface.cpp
++++ cut_efgame/src/game/Q3_Interface.cpp
+@@ -4561,2 +4561,10 @@
+-				COM_StripExtension((const char *)holdText, holdText);
+-				COM_DefaultExtension( holdText, MAX_QPATH, ".wav");
++				// badge: COM_DefaultExtension() clears up to MAX_QPATH bytes, and this string has only its own length
++				char		full[MAX_QPATH];
++				const size_t	room = strlen( holdText );
++				Q_strncpyz( full, holdText, sizeof( full ) );
++				COM_StripExtension( full, full );
++				COM_DefaultExtension( full, sizeof( full ), ".wav" );
++				if ( strlen( full ) <= room )
++					strcpy( (char *)holdText, full );
++				else
++					holdText = G_NewString( full );
+diff -NrU0 efgame/src/ui/ui_atoms.cpp cut_efgame/src/ui/ui_atoms.cpp
+--- efgame/src/ui/ui_atoms.cpp
++++ cut_efgame/src/ui/ui_atoms.cpp
+@@ -1057,0 +1058,2 @@
++static qboolean uis_mouseMoved;	// badge: no arrow in the corner without a mouse
++
+@@ -1066,0 +1069 @@
++	if (dx || dy) uis_mouseMoved = qtrue;
+@@ -1712 +1715 @@
+-	if (uis.cursorDraw)
++	if (uis.cursorDraw && uis_mouseMoved)
+diff -NrU0 efgame/src/ui/ui_controls2.cpp cut_efgame/src/ui/ui_controls2.cpp
+--- efgame/src/ui/ui_controls2.cpp
++++ cut_efgame/src/ui/ui_controls2.cpp
+@@ -3328 +3328 @@
+-	ui.Cmd_ExecuteText( EXEC_APPEND, "vid_restart\n" );
++	ui.Cmd_ExecuteText( EXEC_APPEND, "exec tanmatsu.cfg\n" );	// badge: its keys, and the picture stays as it is
+@@ -3525 +3525 @@
+-	s_controls_video.generic.flags		= QMF_HIGHLIGHT_IF_FOCUS;
++	s_controls_video.generic.flags		= QMF_GRAYED;	// badge: there is one picture size, and the textures are made for it
+diff -NrU0 efgame/src/ui/ui_game.cpp cut_efgame/src/ui/ui_game.cpp
+--- efgame/src/ui/ui_game.cpp
++++ cut_efgame/src/ui/ui_game.cpp
+@@ -1031,0 +1032,2 @@
++static menuframework_s *loadGameMenu;	// the load menu's own, once it was open
++
+@@ -1064,0 +1067,9 @@
++				// In the load menu, the chosen line a second time loads it, so that a key or a pad need not walk back to the button.
++				if (m == loadGameMenu && s_savegame.currentLine == s_savegame.startISaveFile + index && *s_file_desc_field.field.buffer)
++				{
++					UI_ForceMenuOff ();
++					Com_sprintf( commandString, sizeof(commandString), "load %s\n", s_savedata[s_savegame.currentLine].currentSaveFileNames);
++					ui.Cmd_ExecuteText( EXEC_APPEND, commandString);
++					break;
++				}
++
+@@ -1245,0 +1257,22 @@
++// With more files than lines: the list moves on when the cursor goes past its first or last line.
++static qboolean SaveGame_ScrollKey( menuframework_s *m, int key )
++{
++	const int id = (m->cursor >= 0 && m->cursor < m->nitems) ? ((menucommon_s*)m->items[m->cursor])->id : 0;
++
++	if (key == K_DOWNARROW && id == ID_SAVEDCOMMENT1 + MAX_FILEDISP - 1 && s_savegame.saveFileCnt > s_savegame.startISaveFile + MAX_FILEDISP)
++	{
++		s_savegame.startISaveFile++;
++	}
++	else if (key == K_UPARROW && id == ID_SAVEDCOMMENT1 && s_savegame.startISaveFile > 0)
++	{
++		s_savegame.startISaveFile--;
++	}
++	else
++	{
++		return qfalse;
++	}
++	s_savegame.currentId = 0;
++	SaveGame_UpdateWindow();
++	return qtrue;
++}
++
+@@ -1247,0 +1281,4 @@
++	if (SaveGame_ScrollKey( &s_savegame.menu, key ))
++	{
++		return menu_move_sound;
++	}
+@@ -1290 +1326,0 @@
+-	s_savegame.menu.wrapAround					= qfalse;
+@@ -1704,0 +1741,4 @@
++	if (SaveGame_ScrollKey( &s_loadgame.menu, key ))
++	{
++		return menu_move_sound;
++	}
+@@ -1748 +1787,0 @@
+-	s_loadgame.menu.wrapAround				= qfalse;
+@@ -1962 +2001,3 @@
+-{	
++{
++	loadGameMenu = &s_loadgame.menu;
++	
+@@ -2662 +2702,0 @@
+-	s_newgame_menu.wrapAround				= qfalse;
+diff -NrU0 efgame/src/ui/ui_qmenu.cpp cut_efgame/src/ui/ui_qmenu.cpp
+--- efgame/src/ui/ui_qmenu.cpp
++++ cut_efgame/src/ui/ui_qmenu.cpp
+@@ -1915 +1915,2 @@
+-				s->curvalue--;
++				s->curvalue -= s->maxvalue - s->minvalue >= 40 ? (s->maxvalue - s->minvalue) / 20 : 1;	// from end to end in 20
++				if (s->curvalue < s->minvalue) s->curvalue = s->minvalue;
+@@ -1926 +1927,2 @@
+-				s->curvalue++;
++				s->curvalue += s->maxvalue - s->minvalue >= 40 ? (s->maxvalue - s->minvalue) / 20 : 1;
++				if (s->curvalue > s->maxvalue) s->curvalue = s->maxvalue;
