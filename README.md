@@ -108,7 +108,7 @@ Saves of the PC game do not fit.
 
 ## Build
 
-You need ESP-IDF 6.0.2.
+You need ESP-IDF 6.1.1.
 
 ```
 git clone --recurse-submodules https://github.com/annejan/tanmatsu-eliteforce

@@ -7,7 +7,7 @@
 - When the game stands still for a minute, the app goes back to the launcher by itself. 0.1.0 should have done that too, but the detector for it was
   switched off in the release.
 - The licence file of the app has the notice of the motion sensor's driver, which was missing.
-- The common code of the badge's ports is its version 0.4.2. In the game itself nothing changed.
+- The app is built with ESP-IDF v6.1.1, and the common code of the badge's ports is its version 0.4.2. In the game itself nothing changed.
 
 ## 0.1.0
 
