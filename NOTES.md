@@ -223,6 +223,27 @@ the spread between equal runs is not known.
 - **`tools/make-data.sh`** makes the paks in one go, from the game's paks to what goes on the card: about 5 minutes on two cores of a PC. Compared with the paks of the test builds: the same 4,991 files and 3,825
   textures to the byte, and the same 4,560 sounds. Of those, 1,207 differ in their bytes, nearly all of them MP3 files, for which the decoder adds a little noise that depends on what it decoded before.
 
+## 0.1.1: port kit v0.4.2 and ESP-IDF v6.1.1
+
+- **The volume at the start** is the launcher's (`tpk_audio_launcher_volume()`, read in `app_main()`: the engine's task has its stack in PSRAM). In 0.1.0 it was the kit's 100. The game stores no volume for the speaker, so there is no old value to sort out.
+  The mix is loud enough for it. 67 s of a run by script on the PC (menu, `borg1`, `stasis2`; effects 0.8, music 0.25, the engine's own values): median -19.5 dBFS for a second, the loudest tenth from -12.4, 69 samples at the limit.
+  The launcher at 70 is about 27 dB below the 100 of before. How that sounds has to be heard on the badge.
+- **The stall detector** was empty in 0.1.0: `sdkconfigs/release` had switched `CONFIG_FREERTOS_USE_TRACE_FACILITY` off. It is on now, as in the test builds, which ran on the badge with it. After 60 s without a sign of life the app restarts, and that start goes to the launcher.
+  The release has no log, so the cause is not written down anywhere.
+- **A tap of a pad's button or a click**: nothing to change. `ef_pad_sample()` collects the pad's buttons every 10 ms in a task of its own, and `badge_hid_take_state()` gives every press and release of the mouse since the last look.
+- **ESP-IDF v6.1.1** needed no change of the code. The test build's least free memory counts from the start of `app_main()`, because v6.1's own value is 64 KB too low.
+
+  | Release build | 0.1.0 | port kit v0.4.2, v6.0.2, without the trace facility | port kit v0.4.2, v6.1.1, with it |
+  |---|---|---|---|
+  | `eliteforce.bin`, bytes | 1,279,408 | 1,281,584 | 1,296,832 |
+  | `efgame.plg`, `efui.plg`, bytes | 650,368, 316,288 | the same | the same |
+  | Internal RAM of the app's sections, bytes | not looked at | 285,936 | 287,056 |
+
+  Other ports lost about 11 KB of free internal RAM by it. The ninth build had 81,607 bytes free at the least on the badge, so about 70 KB is expected.
+- **Run on the PC by script** (67 s; the badge's pools, the files of the badge's card, the game code of 0.1.0): main menu and "Configure" by a made-up pad, `borg1` with a saved game made and loaded, `stasis2`. The load brought back the ammunition and the time. The player stood at a wall, so the place was the same before the load already, and this run says nothing about that.
+- **The module files** of the v6.1.1 build went through `tools/modules/run.sh`: both load, and the second load is the same as the first.
+- Not run on the badge yet.
+
 ## Lessons for the skill
 
 - **A test that leaves work out needs a switch that leaves it in.** Drawing each picture with and without the culling, in the same run, found the fault in 445 pictures. Two runs compared would not have shown it: half of the pictures
