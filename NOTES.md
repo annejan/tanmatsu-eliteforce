@@ -260,7 +260,9 @@ the spread between equal runs is not known.
   The PC build uses the same function, with a `mkdir()` that answers as the card does (`host/card.c`): it stopped with the same message before the repair and ran the whole script after it. On the badge the repair works with v6.1.1.
 - **Run on the PC by script** (67 s; the badge's pools, the files of the badge's card, the game code of 0.1.0): main menu and "Configure" by a made-up pad, `borg1` with a saved game made and loaded, `stasis2`. The load brought back the ammunition and the time. The player stood at a wall, so the place was the same before the load already, and this run says nothing about that.
 - **The module files** of the release build went through `tools/modules/run.sh`: both load, and the second load is the same as the first.
-- The builds with v6.0.2 have not been run on the badge yet.
+- **On the badge with v6.0.2, 2027-01-01, by script** (test build of 69b4414, `autorun.txt`, a mouse and a gamepad connected as in the run with v6.1.1): menu, `borg1` (median 12.7 pictures a second, slowest tenth 9.9), a saved game made
+  and loaded in 9,694 ms, `stasis2` (16.2 and 9.6), "all maps seen", 0 late refreshes of 6,361, volume 97 from the launcher, no `crash.txt`. Least free internal RAM 80,971 bytes, so neither the port kit nor the second USB device
+  explains the loss with v6.1.1. Time in the "load:" lines 24.6 s, 8.8 of them the card (v6.1.1: 24.9 and 8.9). The release build: main menu at 25 pictures a second.
 
 ## Lessons for the skill
 
