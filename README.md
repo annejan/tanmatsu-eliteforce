@@ -98,10 +98,12 @@ gamepad's cross, or two clicks of the left mouse button skip both.
 | Skip a scene | F | down on the cross | two clicks |
 | Quick save, quick load | F5 (blue cloud), F6 (purple diamond) | in the menu | |
 | Menu | Esc | Start | |
+| Volume | the volume keys | | |
 | In the menus: choose, press, back | arrows, Enter, Esc | cross, A, B | move, left |
 
 Keys and speeds can be changed under **Configure**; "Default settings" there brings these keys back. In the list of saved games,
-press the chosen line a second time to load it. The power button goes back to the launcher at once, without a save.
+press the chosen line a second time to load it. The sound starts at the launcher's volume each time; a change in the game holds
+until you leave it. The power button goes back to the launcher at once, without a save.
 Saves of the PC game do not fit.
 
 ## Build

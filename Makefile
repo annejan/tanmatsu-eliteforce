@@ -24,7 +24,7 @@ APP_TITLE ?= Elite Force
 else
 APP_TITLE ?= Elite Force test
 endif
-APP_REVISION ?= 1
+APP_REVISION ?= 2
 APP_DIR ?= /int/apps/$(APP_SLUG)
 
 # Build parameters
