@@ -223,7 +223,7 @@ the spread between equal runs is not known.
 - **`tools/make-data.sh`** makes the paks in one go, from the game's paks to what goes on the card: about 5 minutes on two cores of a PC. Compared with the paks of the test builds: the same 4,991 files and 3,825
   textures to the byte, and the same 4,560 sounds. Of those, 1,207 differ in their bytes, nearly all of them MP3 files, for which the decoder adds a little noise that depends on what it decoded before.
 
-## 0.1.1: port kit v0.4.2 and ESP-IDF v6.1.1
+## 0.1.1: port kit v0.4.2, and why it stays on ESP-IDF v6.0.2
 
 - **The volume at the start** is the launcher's (`tpk_audio_launcher_volume()`, read in `app_main()`: the engine's task has its stack in PSRAM). In 0.1.0 it was the kit's 100. The game stores no volume for the speaker, so there is no old value to sort out.
   The mix is loud enough for it. 67 s of a run by script on the PC (menu, `borg1`, `stasis2`; effects 0.8, music 0.25, the engine's own values): median -19.5 dBFS for a second, the loudest tenth from -12.4, 69 samples at the limit.
@@ -231,26 +231,44 @@ the spread between equal runs is not known.
 - **The stall detector** was empty in 0.1.0: `sdkconfigs/release` had switched `CONFIG_FREERTOS_USE_TRACE_FACILITY` off. It is on now, as in the test builds, which ran on the badge with it. After 60 s without a sign of life the app restarts, and that start goes to the launcher.
   The release has no log, so the cause is not written down anywhere.
 - **A tap of a pad's button or a click**: nothing to change. `ef_pad_sample()` collects the pad's buttons every 10 ms in a task of its own, and `badge_hid_take_state()` gives every press and release of the mouse since the last look.
-- **ESP-IDF v6.1.1** needed one change of the code. The first test build stopped on the badge with `FS_CreatePath: failed to create path "/sd"`. `Sys_Mkdir()` took only EEXIST as good, and for the card itself it is EINVAL now.
-  It asks `stat()` now (`port/ef_mkdir.c`). The PC build uses the same function, with a `mkdir()` that answers as the card does (`host/card.c`): it stopped with the same message before the repair and ran the whole script after it.
-- The test build's least free memory counts from the start of `app_main()`, because v6.1's own value is 64 KB too low.
+- **ESP-IDF v6.1.1 was tried and taken out again: too little internal RAM stays free.** The test build of d23adc1 played the whole script on the badge (2027-01-01: menu, `borg1`, saved and loaded, `stasis2`; no error, 0 late refreshes,
+  12.5 and 16.2 pictures a second), but it had 48,775 bytes free at the least. Test builds with v6.0.2 had 78,843, 80,803 and 81,607 in the same missions. The limit for a move is 60 KB. A mouse and a pad were connected, one device more than in the older runs.
+- **Where the 33 KB went** (81,607 to 48,775; the older build is 45f9a83, port kit v0.2.1, same settings). Free on the badge, from the two logs:
 
-  | Release build | 0.1.0 | port kit v0.4.2, v6.0.2, without the trace facility | port kit v0.4.2, v6.1.1, with it |
+  | | v6.0.2 | v6.1.1 | less |
   |---|---|---|---|
-  | `eliteforce.bin`, bytes | 1,279,408 | 1,281,584 | 1,296,864 |
-  | `efgame.plg`, `efui.plg`, bytes | 650,368, 316,288 | the same | the same |
-  | Internal RAM of the app's sections, bytes | not looked at | 285,936 | 287,056 |
+  | "At start" | 188,415 | 175,479 | 12,936 |
+  | "Before the engine" | 159,731 | 146,787 | 12,944 |
+  | After 8 s, the four paks are open | 156,507 | 137,387 | 19,120 |
+  | In the menu | 81,895 | 53,275 | 28,620 |
+  | The least | 81,607 | 48,775 | 32,832 |
 
-  Other ports lost about 11 KB of free internal RAM by it. The ninth build had 81,607 bytes free at the least on the badge, so about 70 KB is expected.
+  - **FatFs, about 20 KB.** `ff_memalloc()` was `malloc()`, which is PSRAM here (`CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=0`). In v6.1 it asks for DMA memory first, which is internal RAM (`fatfs/port/freertos/ffsystem.c:30-31`,
+    `CONFIG_FATFS_ALLOC_PREFER_ALIGNED_WORK_BUFFERS`, on by itself), because this project sets `CONFIG_FATFS_ALLOC_PREFER_EXTRAM=n`. Each file open for reading takes 1,544 bytes: a sector of 512, a fast-seek table of 1,024, two heap heads.
+    The four paks are 6,176 bytes, to the byte what is missing after 8 s. The game keeps 9 such files open in the menu and 10 in a mission (counted on the PC): 15,440 bytes. The tables of the mounted card are about 4,900 more (worked out).
+  - **Code and data, 2,080 bytes** (from the two ELF files): v6.1.1 1,344, port kit v0.2.1 to v0.4.2 736. Task stacks have the same sizes, and the trace facility was on in both test builds.
+  - **Not explained: about 6,000 bytes at the start and 1,800 up to the menu.** The second pad or mouse may be in the 1,800. The last 2,800 of "the least" are short: probably files that are opened while a mission loads. Both are guesses.
+  - **For the next try:** `CONFIG_FATFS_ALLOC_PREFER_EXTRAM=y` asks for PSRAM, where these buffers are with v6.0.2 too. Worked out, about 69 KB would stay free. Not tried. With v6.0.2 it changes nothing.
+
+  | Release build | 0.1.0 | 0.1.1, v6.0.2 | tried: v6.1.1 |
+  |---|---|---|---|
+  | `eliteforce.bin`, bytes | 1,279,408 | 1,282,880 | 1,296,864 |
+  | `efgame.plg`, `efui.plg`, bytes | 650,368, 316,288 | the same | the same |
+  | Internal RAM of the app's sections, bytes | not looked at | 286,016 | 287,056 |
+
+- **`Sys_Mkdir()` is repaired all the same** (`port/ef_mkdir.c`): the first test build with v6.1.1 stopped on the badge with `FS_CreatePath: failed to create path "/sd"`, because `mkdir("/sd")` gives EINVAL there and not EEXIST. It asks `stat()` now.
+  The PC build uses the same function, with a `mkdir()` that answers as the card does (`host/card.c`): it stopped with the same message before the repair and ran the whole script after it. On the badge the repair works with v6.1.1.
 - **Run on the PC by script** (67 s; the badge's pools, the files of the badge's card, the game code of 0.1.0): main menu and "Configure" by a made-up pad, `borg1` with a saved game made and loaded, `stasis2`. The load brought back the ammunition and the time. The player stood at a wall, so the place was the same before the load already, and this run says nothing about that.
-- **The module files** of the v6.1.1 build went through `tools/modules/run.sh`: both load, and the second load is the same as the first.
-- On the badge: the first test build only, up to the stop above. The repaired one has not been run there yet.
+- **The module files** of the release build went through `tools/modules/run.sh`: both load, and the second load is the same as the first.
+- The builds with v6.0.2 have not been run on the badge yet.
 
 ## Lessons for the skill
 
 - **From ESP-IDF v6.1 on, `mkdir("/sd")` fails with EINVAL, not EEXIST, and an engine that makes each folder of a path stops at its start.** FatFs R0.15 (v6.0.2, `ff.c:5117`) gave FR_EXIST for the root of a volume, R0.16
   (v6.1.1, `ff.c:5237-5238`) gives FR_INVALID_NAME, which `vfs_fat.c:346` turns into EINVAL. Quake's `FS_CreatePath()` begins with "/sd". After any failed `mkdir()` ask `stat()`: it knows "/sd" as a folder (`vfs_fat_stat()`).
-  C++'s `create_directories()` asks for the state first and is not touched. Let the PC build's `mkdir()` answer EINVAL for the first folder of a path (`-Wl,--wrap=mkdir`, `host/card.c`), or the PC cannot show this. Badge: the fault yes, the repair not yet.
+  C++'s `create_directories()` asks for the state first and is not touched. Let the PC build's `mkdir()` answer EINVAL for the first folder of a path (`-Wl,--wrap=mkdir`, `host/card.c`), or the PC cannot show this. Badge: both seen.
+- **From ESP-IDF v6.1 on, each open file can cost internal RAM.** With `CONFIG_FATFS_ALLOC_PREFER_EXTRAM=n` its sector buffer and fast-seek table move from PSRAM to internal RAM (`ff_memalloc()`): 1,544 bytes a file with a table of 256 entries,
+  15 KB for an engine that keeps 10 files open. Set it to `y` with the move. Before a move, count the open files on the PC (`/proc/<pid>/fd`). Badge: the loss yes (the four paks fit to the byte), the setting not tried.
 - **A test that leaves work out needs a switch that leaves it in.** Drawing each picture with and without the culling, in the same run, found the fault in 445 pictures. Two runs compared would not have shown it: half of the pictures
   of the same program differ from run to run. Source: `SGL_CHECK` in `components/softgl/raster.c`. Badge: no, PC only.
 - **`cp -r` of a build folder makes its objects newer than your last edit**, and nothing is built again. Use `cp -a`, and look for a string of the new code in the result.
