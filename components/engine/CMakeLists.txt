@@ -53,7 +53,7 @@ set(defines -D_GNU_SOURCE -DELITEFORCE -DBOTLIB -DNO_VM_COMPILED -DNO_WINDOW -DU
     -DDEF_COMZONEMEGS=1)
 set(prefix "-include;${CMAKE_CURRENT_LIST_DIR}/port/ef_prefix.h")
 set_source_files_properties(${engine} PROPERTIES COMPILE_OPTIONS "-w;-std=gnu11;-ffast-math;-Wno-incompatible-pointer-types;-Wno-int-conversion;-Wno-implicit-int;-Werror=implicit-function-declaration;${defines};${prefix}")
-set(use_engine port/ef_pad.c port/ef_sys.c port/ef_net.c port/ef_snd.c port/ef_input.c port/ef_glimp.c port/ef_tour.c)
+set(use_engine port/ef_pad.c port/ef_sys.c port/ef_mkdir.c port/ef_net.c port/ef_snd.c port/ef_input.c port/ef_glimp.c port/ef_tour.c)
 set_source_files_properties(${use_engine} PROPERTIES COMPILE_OPTIONS "-Wno-error;${defines};${prefix}")
 target_compile_definitions(${COMPONENT_LIB} PRIVATE NDEBUG EF_CODE_KB=${EF_CODE_KB} EF_GAME_AREA_KB=${EF_GAME_AREA_KB}
     EF_UI_AREA_KB=${EF_UI_AREA_KB})

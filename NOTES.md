@@ -231,7 +231,9 @@ the spread between equal runs is not known.
 - **The stall detector** was empty in 0.1.0: `sdkconfigs/release` had switched `CONFIG_FREERTOS_USE_TRACE_FACILITY` off. It is on now, as in the test builds, which ran on the badge with it. After 60 s without a sign of life the app restarts, and that start goes to the launcher.
   The release has no log, so the cause is not written down anywhere.
 - **A tap of a pad's button or a click**: nothing to change. `ef_pad_sample()` collects the pad's buttons every 10 ms in a task of its own, and `badge_hid_take_state()` gives every press and release of the mouse since the last look.
-- **ESP-IDF v6.1.1** needed no change of the code. The test build's least free memory counts from the start of `app_main()`, because v6.1's own value is 64 KB too low.
+- **ESP-IDF v6.1.1** needed one change of the code. The first test build stopped on the badge with `FS_CreatePath: failed to create path "/sd"`. `Sys_Mkdir()` took only EEXIST as good, and for the card itself it is EINVAL now.
+  It asks `stat()` now (`port/ef_mkdir.c`). The PC build uses the same function, with a `mkdir()` that answers as the card does (`host/card.c`): it stopped with the same message before the repair and ran the whole script after it.
+- The test build's least free memory counts from the start of `app_main()`, because v6.1's own value is 64 KB too low.
 
   | Release build | 0.1.0 | port kit v0.4.2, v6.0.2, without the trace facility | port kit v0.4.2, v6.1.1, with it |
   |---|---|---|---|
@@ -242,10 +244,13 @@ the spread between equal runs is not known.
   Other ports lost about 11 KB of free internal RAM by it. The ninth build had 81,607 bytes free at the least on the badge, so about 70 KB is expected.
 - **Run on the PC by script** (67 s; the badge's pools, the files of the badge's card, the game code of 0.1.0): main menu and "Configure" by a made-up pad, `borg1` with a saved game made and loaded, `stasis2`. The load brought back the ammunition and the time. The player stood at a wall, so the place was the same before the load already, and this run says nothing about that.
 - **The module files** of the v6.1.1 build went through `tools/modules/run.sh`: both load, and the second load is the same as the first.
-- Not run on the badge yet.
+- On the badge: the first test build only, up to the stop above. The repaired one has not been run there yet.
 
 ## Lessons for the skill
 
+- **From ESP-IDF v6.1 on, `mkdir("/sd")` fails with EINVAL, not EEXIST, and an engine that makes each folder of a path stops at its start.** FatFs R0.15 (v6.0.2, `ff.c:5117`) gave FR_EXIST for the root of a volume, R0.16
+  (v6.1.1, `ff.c:5237-5238`) gives FR_INVALID_NAME, which `vfs_fat.c:346` turns into EINVAL. Quake's `FS_CreatePath()` begins with "/sd". After any failed `mkdir()` ask `stat()`: it knows "/sd" as a folder (`vfs_fat_stat()`).
+  C++'s `create_directories()` asks for the state first and is not touched. Let the PC build's `mkdir()` answer EINVAL for the first folder of a path (`-Wl,--wrap=mkdir`, `host/card.c`), or the PC cannot show this. Badge: the fault yes, the repair not yet.
 - **A test that leaves work out needs a switch that leaves it in.** Drawing each picture with and without the culling, in the same run, found the fault in 445 pictures. Two runs compared would not have shown it: half of the pictures
   of the same program differ from run to run. Source: `SGL_CHECK` in `components/softgl/raster.c`. Badge: no, PC only.
 - **`cp -r` of a build folder makes its objects newer than your last edit**, and nothing is built again. Use `cp -a`, and look for a string of the new code in the result.

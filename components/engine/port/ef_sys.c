@@ -6,7 +6,6 @@
 // After tanmatsu-quake3 port/q3_sys.c. The game code: ef_modules.c.
 
 #include <dirent.h>
-#include <errno.h>
 #include <stdarg.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -127,7 +126,6 @@ FILE* Sys_FOpen(const char* path, const char* mode) {
     if (!stat(path, &st) && S_ISDIR(st.st_mode)) return NULL;
     return fopen(path, mode);
 }
-qboolean Sys_Mkdir(const char* path) { return mkdir(path, 0777) == 0 || errno == EEXIST; }
 
 #define MAX_FOUND_FILES 0x1000
 
