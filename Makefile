@@ -28,7 +28,7 @@ APP_REVISION ?= 2
 APP_DIR ?= /int/apps/$(APP_SLUG)
 
 # Build parameters
-IDF_VERSION ?= v6.1.1
+IDF_VERSION ?= v6.0.2
 BUILD ?= build/$(DEVICE)$(VARIANT)
 SDKCONFIG_DEFAULTS ?= sdkconfigs/general;sdkconfigs/$(DEVICE)$(VARIANT_SDKCONFIG)
 SDKCONFIG ?= sdkconfig_$(DEVICE)$(VARIANT)

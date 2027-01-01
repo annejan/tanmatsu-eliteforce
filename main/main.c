@@ -359,12 +359,6 @@ void app_main(void) {
     stall_restart      = 0;
     esp_register_shutdown_handler(on_restart);
 
-#ifndef EF_RELEASE
-    // The least free memory in the log counts from here. From v6.1 on ESP-IDF counts the pool of
-    // CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL as empty at first, and its own value is 64 KB too low.
-    heap_caps_monitor_local_minimum_free_size_start();
-#endif
-
     esp_err_t res = nvs_flash_init();
     if (res == ESP_ERR_NVS_NO_FREE_PAGES || res == ESP_ERR_NVS_NEW_VERSION_FOUND) {
         nvs_flash_erase();
