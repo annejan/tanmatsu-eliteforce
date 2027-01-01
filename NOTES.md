@@ -237,7 +237,7 @@ the spread between equal runs is not known.
 
   | Release build | 0.1.0 | port kit v0.4.2, v6.0.2, without the trace facility | port kit v0.4.2, v6.1.1, with it |
   |---|---|---|---|
-  | `eliteforce.bin`, bytes | 1,279,408 | 1,281,584 | 1,296,832 |
+  | `eliteforce.bin`, bytes | 1,279,408 | 1,281,584 | 1,296,864 |
   | `efgame.plg`, `efui.plg`, bytes | 650,368, 316,288 | the same | the same |
   | Internal RAM of the app's sections, bytes | not looked at | 285,936 | 287,056 |
 
